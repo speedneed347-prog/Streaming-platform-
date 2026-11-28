@@ -243,8 +243,10 @@ fun DownloadTaskCard(
     onShare: (DownloadTask) -> Unit,
     onUseInLoopStudio: (DownloadTask) -> Unit,
     onDelete: (String) -> Unit,
+    onExtractMp3: ((DownloadTask) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val isAudioTask = task.mimeType.startsWith("audio/", ignoreCase = true)
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -271,7 +273,7 @@ fun DownloadTaskCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Thumbnail or video badge
+                // Thumbnail (remote URL or local extracted file) or icon badge
                 Box(
                     modifier = Modifier
                         .size(56.dp)
@@ -279,10 +281,14 @@ fun DownloadTaskCard(
                         .background(StudioSurfaceElevated),
                     contentAlignment = Alignment.Center
                 ) {
-                    val thumb = task.thumbnailPath?.let { File(it) }?.takeIf { it.exists() }
-                    if (thumb != null) {
+                    val thumbModel: Any? = when {
+                        task.thumbnailPath.isNullOrBlank() -> null
+                        task.thumbnailPath.startsWith("http://", true) || task.thumbnailPath.startsWith("https://", true) -> task.thumbnailPath
+                        else -> File(task.thumbnailPath).takeIf { it.exists() }
+                    }
+                    if (thumbModel != null) {
                         AsyncImage(
-                            model = thumb,
+                            model = thumbModel,
                             contentDescription = "Thumbnail for ${task.title}",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.size(56.dp)
@@ -290,8 +296,8 @@ fun DownloadTaskCard(
                     } else {
                         Icon(
                             imageVector = Icons.Filled.VideoFile,
-                            contentDescription = "Video file",
-                            tint = FacebookBlue,
+                            contentDescription = if (isAudioTask) "Audio file" else "Video file",
+                            tint = if (isAudioTask) ElectricCyan else FacebookBlue,
                             modifier = Modifier.size(28.dp)
                         )
                     }
@@ -318,6 +324,9 @@ fun DownloadTaskCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         DownloadStatusBadge(task.status)
+                        if (isAudioTask) {
+                            StatusPill("AUDIO", FacebookBlueSoft, ElectricCyan)
+                        }
                         if (task.completedAtMs != null) {
                             Text(
                                 text = formatDateTime(task.completedAtMs),
@@ -369,7 +378,7 @@ fun DownloadTaskCard(
                         )
                         val metricsText = when (task.status) {
                             DownloadStatus.DOWNLOADING -> "${formatTransferSpeed(task.speedBytesPerSec)} • ETA ${formatEta(task.etaSeconds)}"
-                            DownloadStatus.MERGING -> "Merging streams..."
+                            DownloadStatus.MERGING -> "FFmpeg merging..."
                             DownloadStatus.PAUSED -> if (task.supportsRangeResume) "Resumable" else "Restarts from 0%"
                             else -> "Waiting in queue"
                         }
@@ -390,7 +399,6 @@ fun DownloadTaskCard(
                 )
             }
 
-            // Honest notice (e.g. server doesn't support Range resume / waiting for Wi-Fi)
             AnimatedVisibility(visible = !task.rangeResumeNotice.isNullOrBlank()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -410,7 +418,6 @@ fun DownloadTaskCard(
                 }
             }
 
-            // Error message
             AnimatedVisibility(visible = !task.errorMessage.isNullOrBlank() && task.status == DownloadStatus.FAILED) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -430,7 +437,6 @@ fun DownloadTaskCard(
                 }
             }
 
-            // Real working action buttons
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -492,20 +498,30 @@ fun DownloadTaskCard(
                         }
                     }
                     DownloadStatus.COMPLETED -> {
-                        Button(
-                            onClick = { onUseInLoopStudio(task) },
-                            colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
-                            modifier = Modifier.testTag("use_in_studio_${task.id}")
-                        ) {
-                            Icon(Icons.Filled.Cast, contentDescription = "Use in Loop Studio", modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Loop Studio")
+                        if (!isAudioTask) {
+                            Button(
+                                onClick = { onUseInLoopStudio(task) },
+                                colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
+                                modifier = Modifier.testTag("use_in_studio_${task.id}")
+                            ) {
+                                Icon(Icons.Filled.Cast, contentDescription = "Use in Loop Studio", modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Loop Studio")
+                            }
+                            if (onExtractMp3 != null) {
+                                OutlinedButton(
+                                    onClick = { onExtractMp3(task) },
+                                    modifier = Modifier.testTag("extract_mp3_${task.id}")
+                                ) {
+                                    Text("Extract MP3")
+                                }
+                            }
                         }
                         OutlinedButton(
                             onClick = { onOpen(task) },
                             modifier = Modifier.testTag("open_download_${task.id}")
                         ) {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = "Open downloaded video", modifier = Modifier.size(18.dp))
+                            Icon(Icons.Filled.PlayArrow, contentDescription = "Open downloaded media", modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Open")
                         }
@@ -513,7 +529,7 @@ fun DownloadTaskCard(
                             onClick = { onShare(task) },
                             modifier = Modifier.testTag("share_download_${task.id}")
                         ) {
-                            Icon(Icons.Filled.Share, contentDescription = "Share downloaded video", tint = TextPrimary)
+                            Icon(Icons.Filled.Share, contentDescription = "Share downloaded media", tint = TextPrimary)
                         }
                         IconButton(
                             onClick = { onDelete(task.id) },
@@ -524,7 +540,7 @@ fun DownloadTaskCard(
                     }
                     DownloadStatus.MERGING -> {
                         Text(
-                            text = "Muxing video and audio tracks...",
+                            text = "FFmpeg merging / converting media tracks...",
                             style = MaterialTheme.typography.labelMedium,
                             color = ElectricCyan
                         )
@@ -702,13 +718,8 @@ fun DownloaderDialogs(
             containerColor = StudioSurface,
             title = { Text("Mobile Data Warning", color = TextPrimary) },
             text = {
-                val sizeStr = if (pendingMobileData.format.estimatedSizeBytes > 0L) {
-                    formatFileSize(pendingMobileData.format.estimatedSizeBytes)
-                } else {
-                    "an unknown size"
-                }
                 Text(
-                    text = "You are currently on a metered mobile network. Downloading '${pendingMobileData.analysis.title}' ($sizeStr) may consume cellular data.",
+                    text = "You are currently on a metered mobile network. Downloading '${pendingMobileData.title}' may consume cellular data.",
                     color = TextSecondary
                 )
             },

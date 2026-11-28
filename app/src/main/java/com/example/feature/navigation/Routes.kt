@@ -25,4 +25,6 @@ sealed interface LoopCastRoute {
     @Serializable data object CompletedDownloads : LoopCastRoute
     @Serializable data object DownloadHistory : LoopCastRoute
     @Serializable data object DownloadSettings : LoopCastRoute
+    @Serializable data object PlaylistBatch : LoopCastRoute
+    @Serializable data object EngineManagement : LoopCastRoute
 }

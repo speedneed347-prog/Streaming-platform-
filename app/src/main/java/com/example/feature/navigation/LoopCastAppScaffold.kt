@@ -53,6 +53,8 @@ import com.example.feature.downloader.DownloadSettingsScreen
 import com.example.feature.downloader.DownloaderDialogs
 import com.example.feature.downloader.DownloaderHomeScreen
 import com.example.feature.downloader.DownloaderViewModel
+import com.example.feature.downloader.EngineManagementScreen
+import com.example.feature.downloader.PlaylistAndBatchScreen
 import com.example.feature.downloader.QualitySelectionScreen
 import com.example.feature.downloader.UrlAnalyzerScreen
 import com.example.feature.facebook.FacebookConfigScreen
@@ -111,7 +113,15 @@ fun LoopCastAppScaffold(
     // Downloader module state
     val dlUrlInput by downloaderViewModel.urlInput.collectAsStateWithLifecycle()
     val dlAnalysisState by downloaderViewModel.analysisState.collectAsStateWithLifecycle()
-    val dlSelectedFormatId by downloaderViewModel.selectedFormatId.collectAsStateWithLifecycle()
+    val dlConfig by downloaderViewModel.downloadConfig.collectAsStateWithLifecycle()
+    val dlPlaylistUrl by downloaderViewModel.playlistUrlInput.collectAsStateWithLifecycle()
+    val dlPlaylistInfo by downloaderViewModel.playlistInfo.collectAsStateWithLifecycle()
+    val dlPlaylistLoading by downloaderViewModel.playlistLoading.collectAsStateWithLifecycle()
+    val dlPlaylistError by downloaderViewModel.playlistError.collectAsStateWithLifecycle()
+    val dlSelectedPlaylistIds by downloaderViewModel.selectedPlaylistItemIds.collectAsStateWithLifecycle()
+    val dlBatchUrls by downloaderViewModel.batchUrlsInput.collectAsStateWithLifecycle()
+    val dlEngineHealth by downloaderViewModel.engineHealth.collectAsStateWithLifecycle()
+    val dlEngineBusy by downloaderViewModel.engineBusy.collectAsStateWithLifecycle()
     val dlTasks by downloaderViewModel.allTasks.collectAsStateWithLifecycle()
     val dlHistoryTasks by downloaderViewModel.filteredHistoryTasks.collectAsStateWithLifecycle()
     val dlHistoryFilter by downloaderViewModel.historyFilter.collectAsStateWithLifecycle()
@@ -401,11 +411,12 @@ fun LoopCastAppScaffold(
                         )
                     }
 
-                    // --- Independent Video Downloader Module Screens ---
+                    // --- Independent Universal Video Downloader Module Screens ---
                     composable<LoopCastRoute.DownloaderHome> {
                         DownloaderHomeScreen(
                             urlInput = dlUrlInput,
                             analysisState = dlAnalysisState,
+                            engineHealth = dlEngineHealth,
                             allTasks = dlTasks,
                             storageInfo = dlStorageInfo,
                             snackbarMessage = dlSnackbar,
@@ -413,23 +424,29 @@ fun LoopCastAppScaffold(
                             onPasteUrl = downloaderViewModel::pasteUrl,
                             onAnalyzeClick = {
                                 downloaderViewModel.analyzeCurrentUrl(
-                                    onSuccessNavigate = { navController.navigate(LoopCastRoute.QualitySelection) }
+                                    onSingleVideoReady = { navController.navigate(LoopCastRoute.QualitySelection) },
+                                    onPlaylistReady = { navController.navigate(LoopCastRoute.PlaylistBatch) }
                                 )
                             },
                             onQuickDownloadClick = {
                                 downloaderViewModel.quickAnalyzeAndDownload(
-                                    onMultipleFormatsNavigate = { navController.navigate(LoopCastRoute.QualitySelection) },
+                                    onSelectQualityNavigate = { navController.navigate(LoopCastRoute.QualitySelection) },
+                                    onPlaylistNavigate = { navController.navigate(LoopCastRoute.PlaylistBatch) },
                                     onStartedNavigate = { navController.navigate(LoopCastRoute.ActiveDownloads) }
                                 )
                             },
                             onOpenAnalyzerScreen = { navController.navigate(LoopCastRoute.UrlAnalyzer) },
                             onOpenQualityScreen = { navController.navigate(LoopCastRoute.QualitySelection) },
+                            onOpenPlaylistBatch = { navController.navigate(LoopCastRoute.PlaylistBatch) },
+                            onOpenEngineManagement = {
+                                downloaderViewModel.refreshEngineHealth(checkRemoteLatest = false)
+                                navController.navigate(LoopCastRoute.EngineManagement)
+                            },
                             onOpenQueue = { navController.navigate(LoopCastRoute.DownloadQueue) },
                             onOpenActive = { navController.navigate(LoopCastRoute.ActiveDownloads) },
                             onOpenCompleted = { navController.navigate(LoopCastRoute.CompletedDownloads) },
                             onOpenHistory = { navController.navigate(LoopCastRoute.DownloadHistory) },
                             onOpenSettings = { navController.navigate(LoopCastRoute.DownloadSettings) },
-                            onImportFromDevice = { navigateTopLevel(LoopCastRoute.Library) },
                             onPause = downloaderViewModel::pauseDownload,
                             onResume = downloaderViewModel::resumeDownload,
                             onCancel = downloaderViewModel::cancelDownload,
@@ -442,6 +459,7 @@ fun LoopCastAppScaffold(
                                     navigateTopLevel(LoopCastRoute.Home)
                                 }
                             },
+                            onExtractMp3 = { task -> downloaderViewModel.extractAudioFromCompleted(task) },
                             onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = false) },
                             onClearSnackbar = downloaderViewModel::clearSnackbar
                         )
@@ -455,8 +473,7 @@ fun LoopCastAppScaffold(
                             onPasteUrl = downloaderViewModel::pasteUrl,
                             onAnalyze = { downloaderViewModel.analyzeCurrentUrl() },
                             onProceedToQualitySelection = { navController.navigate(LoopCastRoute.QualitySelection) },
-                            onOpenSettings = { navController.navigate(LoopCastRoute.DownloadSettings) },
-                            onImportFromDevice = { navigateTopLevel(LoopCastRoute.Library) },
+                            onProceedToPlaylistSelection = { navController.navigate(LoopCastRoute.PlaylistBatch) },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -464,11 +481,11 @@ fun LoopCastAppScaffold(
                     composable<LoopCastRoute.QualitySelection> {
                         QualitySelectionScreen(
                             analysisState = dlAnalysisState,
-                            selectedFormatId = dlSelectedFormatId,
+                            config = dlConfig,
                             storageInfo = dlStorageInfo,
-                            onSelectFormat = downloaderViewModel::selectFormat,
+                            onUpdateConfig = downloaderViewModel::updateDownloadConfig,
                             onStartDownload = {
-                                downloaderViewModel.startSelectedDownload(
+                                downloaderViewModel.startConfiguredDownload(
                                     onStarted = {
                                         navController.navigate(LoopCastRoute.ActiveDownloads) {
                                             popUpTo(LoopCastRoute.DownloaderHome) { inclusive = false }
@@ -476,6 +493,50 @@ fun LoopCastAppScaffold(
                                     }
                                 )
                             },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.PlaylistBatch> {
+                        PlaylistAndBatchScreen(
+                            playlistUrlInput = dlPlaylistUrl,
+                            playlistInfo = dlPlaylistInfo,
+                            playlistLoading = dlPlaylistLoading,
+                            playlistError = dlPlaylistError,
+                            selectedItemIds = dlSelectedPlaylistIds,
+                            batchUrlsInput = dlBatchUrls,
+                            onPlaylistUrlChange = downloaderViewModel::onPlaylistUrlInputChange,
+                            onAnalyzePlaylist = downloaderViewModel::analyzePlaylistUrl,
+                            onToggleItem = downloaderViewModel::togglePlaylistItem,
+                            onSelectAllItems = downloaderViewModel::selectAllPlaylistItems,
+                            onEnqueuePlaylist = { all, mode, maxH, audioFmt ->
+                                downloaderViewModel.enqueuePlaylistItems(
+                                    downloadAll = all,
+                                    mode = mode,
+                                    maxHeightPx = maxH,
+                                    audioFormat = audioFmt,
+                                    onQueued = { navController.navigate(LoopCastRoute.DownloadQueue) }
+                                )
+                            },
+                            onBatchUrlsChange = downloaderViewModel::onBatchUrlsInputChange,
+                            onEnqueueBatch = { mode, maxH, audioFmt ->
+                                downloaderViewModel.enqueueBatchUrls(
+                                    mode = mode,
+                                    maxHeightPx = maxH,
+                                    audioFormat = audioFmt,
+                                    onQueued = { navController.navigate(LoopCastRoute.DownloadQueue) }
+                                )
+                            },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.EngineManagement> {
+                        EngineManagementScreen(
+                            health = dlEngineHealth,
+                            isBusy = dlEngineBusy,
+                            onCheckUpdates = { downloaderViewModel.refreshEngineHealth(checkRemoteLatest = true) },
+                            onUpdateEngineNow = downloaderViewModel::updateEngineNow,
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -535,6 +596,7 @@ fun LoopCastAppScaffold(
                                     navigateTopLevel(LoopCastRoute.Home)
                                 }
                             },
+                            onExtractMp3 = { task -> downloaderViewModel.extractAudioFromCompleted(task) },
                             onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = true) },
                             onBack = { navController.popBackStack() }
                         )
@@ -564,17 +626,35 @@ fun LoopCastAppScaffold(
                         DownloadSettingsScreen(
                             settings = dlSettings,
                             storageInfo = dlStorageInfo,
+                            engineHealth = dlEngineHealth,
                             onMaxConcurrentChange = downloaderViewModel::updateMaxConcurrent,
+                            onMaxQueueSizeChange = downloaderViewModel::updateMaxQueueSize,
                             onDefaultQualityChange = downloaderViewModel::updateDefaultQuality,
+                            onDefaultAudioFormatChange = downloaderViewModel::updateDefaultAudioFormat,
+                            onDefaultAudioBitrateChange = downloaderViewModel::updateDefaultAudioBitrate,
+                            onAutoFormatSelectionChange = downloaderViewModel::updateAutoFormatSelection,
+                            onAutoMergeChange = downloaderViewModel::updateAutoMergeVideoAudio,
+                            onFilenameTemplateSave = downloaderViewModel::updateFilenameTemplate,
                             onWifiOnlyChange = downloaderViewModel::updateWifiOnly,
                             onMobileDataWarningChange = downloaderViewModel::updateMobileDataWarning,
+                            onBackgroundDownloadingChange = downloaderViewModel::updateBackgroundDownloading,
+                            onAutoRetryCountChange = downloaderViewModel::updateAutoRetryCount,
                             onNotificationsEnabledChange = downloaderViewModel::updateNotificationsEnabled,
                             onPickCustomFolder = downloaderViewModel::updateCustomStorageFolder,
                             onDuplicateDetectionChange = downloaderViewModel::updateDuplicateDetection,
                             onAutoImportLibraryChange = downloaderViewModel::updateAutoImportToLibrary,
                             onAutoThumbnailChange = downloaderViewModel::updateAutoGenerateThumbnail,
-                            onSaveFacebookGraphToken = downloaderViewModel::saveFacebookGraphToken,
-                            onSaveCustomBearerToken = downloaderViewModel::saveCustomBearerToken,
+                            onSubtitlesByDefaultChange = downloaderViewModel::updateDownloadSubtitlesByDefault,
+                            onPreferredSubLangChange = downloaderViewModel::updatePreferredSubtitleLanguage,
+                            onPreferredSubFormatChange = downloaderViewModel::updatePreferredSubtitleFormat,
+                            onEmbedSubtitlesChange = downloaderViewModel::updateEmbedSubtitles,
+                            onEmbedMetadataChange = downloaderViewModel::updateEmbedMetadata,
+                            onEmbedThumbnailChange = downloaderViewModel::updateEmbedThumbnail,
+                            onSaveDescriptionChange = downloaderViewModel::updateSaveDescription,
+                            onOpenEngineManagement = {
+                                downloaderViewModel.refreshEngineHealth(checkRemoteLatest = false)
+                                navController.navigate(LoopCastRoute.EngineManagement)
+                            },
                             onBack = { navController.popBackStack() }
                         )
                     }

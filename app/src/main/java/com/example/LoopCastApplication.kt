@@ -79,6 +79,12 @@ class AppContainer(application: Application) {
             ProviderRegistry.defaultAdapters(tokenProvider = authorizedTokenProvider)
         )
     )
+    val ffmpegProcessor = com.example.downloader.engine.FfmpegMediaProcessor(application)
+    val ytDlpEngine = com.example.downloader.engine.AndroidYtDlpEngine(
+        context = application,
+        securityValidator = downloadSecurityValidator,
+        ffmpegProcessor = ffmpegProcessor
+    )
     val downloadManager = DownloadManager(
         context = application,
         repository = downloaderRepository,
@@ -88,7 +94,9 @@ class AppContainer(application: Application) {
         urlAnalyzer = urlAnalyzer,
         securityValidator = downloadSecurityValidator,
         videoLibraryRepository = videoLibraryRepository,
-        metadataExtractor = metadataExtractor
+        metadataExtractor = metadataExtractor,
+        ffmpegProcessor = ffmpegProcessor,
+        ytDlpEngine = ytDlpEngine
     )
 }
 

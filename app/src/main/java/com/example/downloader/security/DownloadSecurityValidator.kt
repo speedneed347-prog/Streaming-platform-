@@ -153,8 +153,11 @@ class DownloadSecurityValidator(
         val isOgg = matchesPrefix(header, read, byteArrayOf('O'.code.toByte(), 'g'.code.toByte(), 'g'.code.toByte(), 'S'.code.toByte()))
         val isMpegTs = header[0] == 0x47.toByte()
         val isHls = asciiHead.startsWith("#extm3u")
+        val isId3Mp3 = matchesPrefix(header, read, byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte()))
+        val isMp3FrameSync = read >= 2 && (header[0].toInt() and 0xFF) == 0xFF && ((header[1].toInt() and 0xE0) == 0xE0)
+        val isFlac = matchesPrefix(header, read, byteArrayOf('f'.code.toByte(), 'L'.code.toByte(), 'a'.code.toByte(), 'C'.code.toByte()))
 
-        val isKnownMedia = isIsoBmff || isEbml || isRiff || isFlv || isOgg || isMpegTs || isHls
+        val isKnownMedia = isIsoBmff || isEbml || isRiff || isFlv || isOgg || isMpegTs || isHls || isId3Mp3 || isMp3FrameSync || isFlac
         if (!isKnownMedia) {
             return "File content failed media signature verification (expected $expectedMime)."
         }
@@ -230,7 +233,10 @@ class DownloadSecurityValidator(
     }
 
     companion object {
-        private val ALLOWED_MEDIA_EXTENSIONS = setOf("mp4", "m4v", "webm", "mkv", "mov", "ts", "ogv", "avi")
+        private val ALLOWED_MEDIA_EXTENSIONS = setOf(
+            "mp4", "m4v", "webm", "mkv", "mov", "ts", "ogv", "avi",
+            "mp3", "m4a", "wav", "flac", "opus", "ogg", "aac"
+        )
         private val BLOCKED_EXTENSIONS = listOf(
             ".apk", ".dex", ".so", ".exe", ".msi", ".bat", ".cmd", ".sh", ".elf", ".jar", ".dmg", ".bin", ".php", ".html", ".htm", ".js"
         )

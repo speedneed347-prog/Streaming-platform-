@@ -28,10 +28,12 @@ enum class QualityTier(val displayLabel: String, val heightPx: Int) {
     P1080("1080p Full HD", 1080),
     P1440("1440p 2K", 1440),
     P2160("2160p 4K", 2160),
+    P4320("4320p 8K", 4320),
     UNKNOWN("Original", 0);
 
     companion object {
         fun fromHeight(height: Int): QualityTier = when {
+            height >= 3800 -> P4320
             height >= 2000 -> P2160
             height >= 1300 -> P1440
             height >= 960 -> P1080
@@ -159,10 +161,25 @@ data class DownloadTask(
 
 data class DownloaderSettings(
     val maxConcurrentDownloads: Int = 2,
+    val maxQueueSize: Int = 50,
     val defaultQualityLabel: String = "Best Available",
+    val defaultAudioFormat: String = "MP3",
+    val defaultAudioBitrateKbps: Int = 192,
+    val autoFormatSelection: Boolean = true,
+    val autoMergeVideoAudio: Boolean = true,
+    val filenameTemplate: String = "%(title)s [%(height)sp].%(ext)s",
     val wifiOnly: Boolean = false,
     val mobileDataWarning: Boolean = true,
     val notificationsEnabled: Boolean = true,
+    val backgroundDownloadingEnabled: Boolean = true,
+    val autoRetryCount: Int = 2,
+    val downloadSubtitlesByDefault: Boolean = false,
+    val preferredSubtitleLanguage: String = "en",
+    val preferredSubtitleFormat: String = "SRT",
+    val embedSubtitles: Boolean = false,
+    val embedMetadata: Boolean = true,
+    val embedThumbnail: Boolean = true,
+    val saveDescription: Boolean = false,
     val customFolderUri: String? = null,
     val storageFolderDisplay: String = DownloadTask.DEFAULT_FOLDER_DISPLAY,
     val duplicateDetectionEnabled: Boolean = true,

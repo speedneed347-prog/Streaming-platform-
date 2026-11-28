@@ -2,7 +2,9 @@ package com.example.feature.downloader
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,14 +17,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.PauseCircle
+import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Queue
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -49,22 +53,25 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.downloader.model.DownloadStatus
 import com.example.downloader.model.DownloadTask
+import com.example.downloader.model.EngineHealthStatus
 import com.example.downloader.model.StorageInfo
+import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.FacebookBlue
 import com.example.ui.theme.StatusConnectedGreen
 import com.example.ui.theme.StatusErrorContainer
 import com.example.ui.theme.StatusErrorRose
 import com.example.ui.theme.StatusWarningAmber
-import com.example.ui.theme.StatusWarningContainer
 import com.example.ui.theme.StudioBackground
 import com.example.ui.theme.StudioOutline
 import com.example.ui.theme.StudioSurface
@@ -77,7 +84,8 @@ import com.example.ui.theme.TextSecondary
 @Composable
 fun DownloaderHomeScreen(
     urlInput: String,
-    analysisState: AnalysisUiState,
+    analysisState: UniversalAnalysisUiState,
+    engineHealth: EngineHealthStatus,
     allTasks: List<DownloadTask>,
     storageInfo: StorageInfo,
     snackbarMessage: String?,
@@ -87,12 +95,13 @@ fun DownloaderHomeScreen(
     onQuickDownloadClick: () -> Unit,
     onOpenAnalyzerScreen: () -> Unit,
     onOpenQualityScreen: () -> Unit,
+    onOpenPlaylistBatch: () -> Unit,
+    onOpenEngineManagement: () -> Unit,
     onOpenQueue: () -> Unit,
     onOpenActive: () -> Unit,
     onOpenCompleted: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
-    onImportFromDevice: () -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onCancel: (String) -> Unit,
@@ -100,6 +109,7 @@ fun DownloaderHomeScreen(
     onOpen: (DownloadTask) -> Unit,
     onShare: (DownloadTask) -> Unit,
     onUseInLoopStudio: (DownloadTask) -> Unit,
+    onExtractMp3: (DownloadTask) -> Unit,
     onDelete: (String) -> Unit,
     onClearSnackbar: () -> Unit
 ) {
@@ -117,7 +127,6 @@ fun DownloaderHomeScreen(
     val queuedTasks = remember(allTasks) { allTasks.filter { it.status == DownloadStatus.QUEUED } }
     val pausedTasks = remember(allTasks) { allTasks.filter { it.status == DownloadStatus.PAUSED } }
     val completedTasks = remember(allTasks) { allTasks.filter { it.status == DownloadStatus.COMPLETED } }
-    val failedTasks = remember(allTasks) { allTasks.filter { it.status == DownloadStatus.FAILED } }
 
     Scaffold(
         containerColor = StudioBackground,
@@ -126,15 +135,21 @@ fun DownloaderHomeScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("Video Downloader", fontWeight = FontWeight.Bold, color = TextPrimary)
+                        Text("Universal Downloader", fontWeight = FontWeight.Bold, color = TextPrimary)
                         Text(
-                            text = "LoopCast Live Media Acquisition",
+                            text = "yt-dlp + FFmpeg • Local Engine",
                             style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondary
+                            color = ElectricCyan
                         )
                     }
                 },
                 actions = {
+                    IconButton(
+                        onClick = onOpenEngineManagement,
+                        modifier = Modifier.testTag("downloader_open_engine")
+                    ) {
+                        Icon(Icons.Filled.Build, contentDescription = "Engine Management", tint = TextPrimary)
+                    }
                     IconButton(
                         onClick = onOpenHistory,
                         modifier = Modifier.testTag("downloader_open_history")
@@ -157,9 +172,71 @@ fun DownloaderHomeScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // URL Input + Paste + Analyze + Download Card
+            // Compact Engine Health Strip (yt-dlp + FFmpeg + 127.0.0.1)
+            item {
+                Card(
+                    onClick = onOpenEngineManagement,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("downloader_engine_banner"),
+                    colors = CardDefaults.cardColors(containerColor = StudioSurface),
+                    border = BorderStroke(
+                        1.dp,
+                        if (engineHealth.healthy) StatusConnectedGreen.copy(alpha = 0.5f) else StudioOutline
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(if (engineHealth.healthy) StatusConnectedGreen else StatusWarningAmber)
+                            )
+                            Column {
+                                Text(
+                                    text = "yt-dlp ${engineHealth.ytDlpVersion} • FFmpeg ${if (engineHealth.ffmpegInstalled) "Ready" else "Pending"}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (engineHealth.localServerRunning) {
+                                        "Local API ${engineHealth.localServerAddress} • ${if (engineHealth.extractorCount > 0) "${engineHealth.extractorCount} extractors" else "Universal extractors"}"
+                                    } else {
+                                        "Starting local loopback server..."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (engineHealth.updateAvailable) {
+                            StatusPill("UPDATE", FacebookBlue, TextPrimary)
+                        } else {
+                            Text("Manage", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+                        }
+                    }
+                }
+            }
+
+            // Universal URL Input + Paste + Analyze + Download Card
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -177,7 +254,7 @@ fun DownloaderHomeScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Paste Authorized Media URL",
+                                text = "Paste Any Video or Playlist URL",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary,
                                 fontWeight = FontWeight.SemiBold
@@ -189,7 +266,7 @@ fun DownloaderHomeScreen(
                             ) {
                                 Icon(Icons.Filled.ContentPaste, contentDescription = "Paste URL", modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Paste URL")
+                                Text("Paste")
                             }
                         }
 
@@ -198,7 +275,7 @@ fun DownloaderHomeScreen(
                             onValueChange = onUrlInputChange,
                             placeholder = {
                                 Text(
-                                    "https://.../video.mp4, .webm, or authorized .m3u8",
+                                    "YouTube, Facebook, Instagram, TikTok, X, Reddit, Vimeo, Twitch...",
                                     color = TextMuted
                                 )
                             },
@@ -209,7 +286,7 @@ fun DownloaderHomeScreen(
                         )
 
                         Text(
-                            text = "Supports direct MP4/WebM/MOV/MKV URLs, authorized unencrypted HLS (.m3u8), and user-owned cloud media links.",
+                            text = "Powered by yt-dlp's full extractor ecosystem: social videos, playlists, live streams, audio extraction (MP3/FLAC/M4A), subtitles, and direct links.",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextMuted
                         )
@@ -220,20 +297,20 @@ fun DownloaderHomeScreen(
                         ) {
                             OutlinedButton(
                                 onClick = onAnalyzeClick,
-                                enabled = analysisState !is AnalysisUiState.Analyzing,
+                                enabled = analysisState !is UniversalAnalysisUiState.Analyzing,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
                                     .testTag("downloader_analyze_button")
                             ) {
-                                if (analysisState is AnalysisUiState.Analyzing) {
+                                if (analysisState is UniversalAnalysisUiState.Analyzing) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(18.dp),
                                         strokeWidth = 2.dp,
                                         color = ElectricCyan
                                     )
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Analyzing...")
+                                    Text("Extracting...")
                                 } else {
                                     Icon(Icons.Filled.Search, contentDescription = "Analyze URL", modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
@@ -243,23 +320,23 @@ fun DownloaderHomeScreen(
 
                             Button(
                                 onClick = onQuickDownloadClick,
-                                enabled = analysisState !is AnalysisUiState.Analyzing,
+                                enabled = analysisState !is UniversalAnalysisUiState.Analyzing,
                                 colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(48.dp)
                                     .testTag("downloader_download_button")
                             ) {
-                                Icon(Icons.Filled.Download, contentDescription = "Download video", modifier = Modifier.size(18.dp))
+                                Icon(Icons.Filled.Download, contentDescription = "Download media", modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Download")
                             }
                         }
 
-                        // Inline analysis result preview / guidance
-                        AnimatedVisibility(visible = analysisState !is AnalysisUiState.Idle && analysisState !is AnalysisUiState.Analyzing) {
+                        AnimatedVisibility(visible = analysisState !is UniversalAnalysisUiState.Idle && analysisState !is UniversalAnalysisUiState.Analyzing) {
                             when (analysisState) {
-                                is AnalysisUiState.Ready -> {
+                                is UniversalAnalysisUiState.Ready -> {
+                                    val info = analysisState.info
                                     Card(
                                         colors = CardDefaults.cardColors(containerColor = StudioSurfaceVariant),
                                         border = BorderStroke(1.dp, FacebookBlue),
@@ -272,72 +349,43 @@ fun DownloaderHomeScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text(
-                                                    text = analysisState.result.title,
+                                                    text = info.title,
                                                     style = MaterialTheme.typography.titleSmall,
                                                     color = TextPrimary,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
-                                                Text(
-                                                    text = "${analysisState.result.providerName} • ${analysisState.result.formats.size} format(s) ready",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = ElectricCyan
-                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        text = "${info.extractorName} • ${if (info.isPlaylist) "${info.playlistCount} items" else "${info.formats.size} formats"}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = ElectricCyan
+                                                    )
+                                                    if (info.isLive) {
+                                                        StatusPill("LIVE", BroadcastCrimson, TextPrimary)
+                                                    }
+                                                }
                                             }
                                             Button(
-                                                onClick = onOpenQualityScreen,
+                                                onClick = {
+                                                    if (info.isPlaylist && info.playlistEntries.isNotEmpty()) {
+                                                        onOpenPlaylistBatch()
+                                                    } else {
+                                                        onOpenQualityScreen()
+                                                    }
+                                                },
                                                 colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
                                                 modifier = Modifier.testTag("downloader_choose_quality_button")
                                             ) {
-                                                Text("Select Quality")
+                                                Text(if (info.isPlaylist) "Select Items" else "Formats")
                                             }
                                         }
                                     }
                                 }
-                                is AnalysisUiState.Unsupported -> {
-                                    Card(
-                                        colors = CardDefaults.cardColors(containerColor = StatusWarningContainer),
-                                        shape = RoundedCornerShape(12.dp)
-                                    ) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(
-                                                text = "${analysisState.result.providerName}: Authorization Required",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = StatusWarningAmber,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Text(
-                                                text = analysisState.result.reason,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = TextPrimary
-                                            )
-                                            Text(
-                                                text = analysisState.result.guidance,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = TextSecondary
-                                            )
-                                            if (analysisState.result.providerName.equals("Facebook", ignoreCase = true)) {
-                                                Button(
-                                                    onClick = onOpenSettings,
-                                                    colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
-                                                    modifier = Modifier.testTag("unsupported_configure_fb_token")
-                                                ) {
-                                                    Text("Configure Facebook Graph API Token")
-                                                }
-                                            } else {
-                                                OutlinedButton(
-                                                    onClick = onImportFromDevice,
-                                                    modifier = Modifier.testTag("unsupported_import_device_video")
-                                                ) {
-                                                    Text("Import Exported Video from Device")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                is AnalysisUiState.Error -> {
+                                is UniversalAnalysisUiState.Error -> {
                                     Card(
                                         colors = CardDefaults.cardColors(containerColor = StatusErrorContainer),
                                         shape = RoundedCornerShape(12.dp)
@@ -368,7 +416,7 @@ fun DownloaderHomeScreen(
                 StorageOverviewCard(storageInfo = storageInfo)
             }
 
-            // Dashboard Status Grid (Active, Queue, Completed, Paused, Failed)
+            // 6-Tile Dashboard Grid
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -411,29 +459,20 @@ fun DownloaderHomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         DashboardMetricTile(
-                            title = "Paused",
-                            count = pausedTasks.size,
-                            icon = Icons.Filled.PauseCircle,
-                            accent = StatusWarningAmber,
-                            onClick = onOpenQueue,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("tile_paused_downloads")
-                        )
-                        DashboardMetricTile(
-                            title = "Failed",
-                            count = failedTasks.size,
-                            icon = Icons.Filled.ErrorOutline,
-                            accent = StatusErrorRose,
-                            onClick = onOpenHistory,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("tile_failed_downloads")
-                        )
-                        DashboardMetricTile(
-                            title = "Analyzer",
+                            title = "Playlist & Batch",
                             count = null,
-                            subtitle = "Inspect URL",
+                            subtitle = "Multi-URL",
+                            icon = Icons.Filled.PlaylistPlay,
+                            accent = FacebookBlue,
+                            onClick = onOpenPlaylistBatch,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tile_playlist_batch")
+                        )
+                        DashboardMetricTile(
+                            title = "URL Inspector",
+                            count = null,
+                            subtitle = "Deep Probe",
                             icon = Icons.Filled.Search,
                             accent = ElectricCyan,
                             onClick = onOpenAnalyzerScreen,
@@ -441,11 +480,22 @@ fun DownloaderHomeScreen(
                                 .weight(1f)
                                 .testTag("tile_url_analyzer")
                         )
+                        DashboardMetricTile(
+                            title = "Engine",
+                            count = null,
+                            subtitle = if (engineHealth.updateAvailable) "Update" else "yt-dlp",
+                            icon = Icons.Filled.Build,
+                            accent = if (engineHealth.healthy) StatusConnectedGreen else StatusWarningAmber,
+                            onClick = onOpenEngineManagement,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("tile_engine_management")
+                        )
                     }
                 }
             }
 
-            // Active & Recent Downloads Feed
+            // Recent Downloads Feed
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -491,12 +541,12 @@ fun DownloaderHomeScreen(
                                 modifier = Modifier.size(36.dp)
                             )
                             Text(
-                                text = "No downloads yet",
+                                text = "Ready for Universal Downloads",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Paste a direct MP4, WebM, or authorized HLS link above to analyze formats and save videos directly into Loop Studio.",
+                                text = "Paste any yt-dlp supported website, social media link, playlist, live stream, or direct media URL above to inspect real formats, extract audio, download subtitles, and send videos to Loop Studio.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -514,6 +564,7 @@ fun DownloaderHomeScreen(
                         onOpen = onOpen,
                         onShare = onShare,
                         onUseInLoopStudio = onUseInLoopStudio,
+                        onExtractMp3 = onExtractMp3,
                         onDelete = onDelete
                     )
                 }
@@ -556,13 +607,15 @@ private fun DashboardMetricTile(
                     text = subtitle,
                     style = MaterialTheme.typography.labelMedium,
                     color = accent,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
                 )
             }
             Text(
                 text = title,
                 style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary
+                color = TextSecondary,
+                maxLines = 1
             )
         }
     }

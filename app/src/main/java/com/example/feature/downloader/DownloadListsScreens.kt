@@ -116,6 +116,7 @@ fun CompletedDownloadsScreen(
     onOpen: (DownloadTask) -> Unit,
     onShare: (DownloadTask) -> Unit,
     onUseInLoopStudio: (DownloadTask) -> Unit,
+    onExtractMp3: (DownloadTask) -> Unit,
     onDelete: (String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -125,7 +126,7 @@ fun CompletedDownloadsScreen(
         tasks = completedItems,
         emptyIcon = Icons.Filled.CheckCircle,
         emptyTitle = "No completed downloads yet",
-        emptySubtitle = "Completed and verified videos are automatically saved to storage and can be sent straight to Loop Studio.",
+        emptySubtitle = "Completed and verified downloads are saved to storage and videos can be sent straight to Loop Studio or converted to MP3 via FFmpeg.",
         backTag = "completed_back",
         onPause = onPause,
         onResume = onResume,
@@ -134,6 +135,7 @@ fun CompletedDownloadsScreen(
         onOpen = onOpen,
         onShare = onShare,
         onUseInLoopStudio = onUseInLoopStudio,
+        onExtractMp3 = onExtractMp3,
         onDelete = onDelete,
         onBack = onBack
     )
@@ -155,6 +157,7 @@ private fun DownloadTaskListTemplate(
     onOpen: (DownloadTask) -> Unit,
     onShare: (DownloadTask) -> Unit,
     onUseInLoopStudio: (DownloadTask) -> Unit,
+    onExtractMp3: ((DownloadTask) -> Unit)? = null,
     onDelete: (String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -203,6 +206,7 @@ private fun DownloadTaskListTemplate(
                         onOpen = onOpen,
                         onShare = onShare,
                         onUseInLoopStudio = onUseInLoopStudio,
+                        onExtractMp3 = onExtractMp3,
                         onDelete = onDelete
                     )
                 }

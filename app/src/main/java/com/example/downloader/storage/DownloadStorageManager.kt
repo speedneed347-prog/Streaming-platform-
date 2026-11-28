@@ -45,12 +45,26 @@ class DownloadStorageManager(
         return File(getStagingDirectory(), "${safeId}.${extension}")
     }
 
+    fun getTaskWorkspaceDirectory(taskId: String): File {
+        val safeId = taskId.replace(Regex("[^A-Za-z0-9\\-_]"), "")
+        return File(getStagingDirectory(), "job_$safeId").apply { mkdirs() }
+    }
+
+    fun deleteTaskWorkspace(taskId: String) {
+        runCatching {
+            val dir = getTaskWorkspaceDirectory(taskId)
+            if (dir.canonicalPath.startsWith(getStagingDirectory().canonicalPath + File.separator)) {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
     fun deleteStagingFile(path: String?) {
         if (path.isNullOrBlank()) return
         runCatching {
             val file = File(path)
             if (file.canonicalPath.startsWith(getStagingDirectory().canonicalPath + File.separator)) {
-                file.delete()
+                if (file.isDirectory) file.deleteRecursively() else file.delete()
             }
         }
     }
@@ -93,7 +107,7 @@ class DownloadStorageManager(
         customFolderTreeUri: String?,
         customFolderDisplay: String
     ): SavedMediaLocation = withContext(Dispatchers.IO) {
-        val ext = requestedFileName.substringAfterLast('.', "mp4")
+        val ext = requestedFileName.substringAfterLast('.', stagingFile.extension.ifBlank { "mp4" })
         val safeFileName = securityValidator.sanitizeFileName(requestedFileName, ext)
 
         // 1. Custom SAF Folder if user picked one and permission is still valid
@@ -108,7 +122,7 @@ class DownloadStorageManager(
             if (safSaved != null) return@withContext safSaved
         }
 
-        // 2. Android 10+ (API 29+) MediaStore Movies/LoopCast Live/ (no broad permissions required)
+        // 2. Android 10+ (API 29+) MediaStore Movies/Music/Downloads (no broad permissions required)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val mediaStoreSaved = trySaveToMediaStore(
                 stagingFile = stagingFile,
@@ -118,8 +132,8 @@ class DownloadStorageManager(
             if (mediaStoreSaved != null) return@withContext mediaStoreSaved
         }
 
-        // 3. Fallback / API 26-28: App-scoped Movies/LoopCast Live/
-        saveToAppScopedMovies(stagingFile, safeFileName)
+        // 3. Fallback / API 26-28: App-scoped Movies or Music/LoopCast Live/
+        saveToAppScopedDirectory(stagingFile, safeFileName, mimeType)
     }
 
     private fun trySaveToSafTree(
@@ -156,14 +170,33 @@ class DownloadStorageManager(
     ): SavedMediaLocation? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val resolver = context.contentResolver
-        val relativePath = "${Environment.DIRECTORY_MOVIES}/LoopCast Live"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-            put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
-            put(MediaStore.Video.Media.IS_PENDING, 1)
+        val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+        val isVideo = mimeType.startsWith("video/", ignoreCase = true)
+
+        val (collection, relativePath, displayPrefix) = when {
+            isAudio -> Triple(
+                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                "${Environment.DIRECTORY_MUSIC}/LoopCast Live",
+                "Music/LoopCast Live/"
+            )
+            isVideo -> Triple(
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                "${Environment.DIRECTORY_MOVIES}/LoopCast Live",
+                DownloadTask.DEFAULT_FOLDER_DISPLAY
+            )
+            else -> Triple(
+                MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                "${Environment.DIRECTORY_DOWNLOADS}/LoopCast Live",
+                "Download/LoopCast Live/"
+            )
         }
-        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
         val itemUri = resolver.insert(collection, values) ?: return null
         return try {
             val out = resolver.openOutputStream(itemUri)
@@ -174,12 +207,12 @@ class DownloadStorageManager(
                 }
             }
             val completeValues = ContentValues().apply {
-                put(MediaStore.Video.Media.IS_PENDING, 0)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
             resolver.update(itemUri, completeValues, null, null)
             SavedMediaLocation(
                 uriString = itemUri.toString(),
-                displayLocation = "${DownloadTask.DEFAULT_FOLDER_DISPLAY}$fileName",
+                displayLocation = "$displayPrefix$fileName",
                 finalFileName = fileName
             )
         } catch (e: Exception) {
@@ -188,8 +221,17 @@ class DownloadStorageManager(
         }
     }
 
-    private fun saveToAppScopedMovies(stagingFile: File, fileName: String): SavedMediaLocation {
-        val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+    private fun saveToAppScopedDirectory(
+        stagingFile: File,
+        fileName: String,
+        mimeType: String
+    ): SavedMediaLocation {
+        val dirType = when {
+            mimeType.startsWith("audio/", ignoreCase = true) -> Environment.DIRECTORY_MUSIC
+            mimeType.startsWith("video/", ignoreCase = true) -> Environment.DIRECTORY_MOVIES
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
+        val baseDir = context.getExternalFilesDir(dirType) ?: context.filesDir
         val targetDir = File(baseDir, "LoopCast Live").apply { mkdirs() }
         val targetFile = makeUniqueFile(targetDir, fileName)
         FileInputStream(stagingFile).use { input ->
@@ -202,9 +244,14 @@ class DownloadStorageManager(
             "${context.packageName}.fileprovider",
             targetFile
         )
+        val prefix = when (dirType) {
+            Environment.DIRECTORY_MUSIC -> "Music/LoopCast Live/"
+            Environment.DIRECTORY_DOWNLOADS -> "Download/LoopCast Live/"
+            else -> DownloadTask.DEFAULT_FOLDER_DISPLAY
+        }
         return SavedMediaLocation(
             uriString = contentUri.toString(),
-            displayLocation = "${DownloadTask.DEFAULT_FOLDER_DISPLAY}${targetFile.name}",
+            displayLocation = "$prefix${targetFile.name}",
             finalFileName = targetFile.name
         )
     }
