@@ -429,6 +429,7 @@ fun LoopCastAppScaffold(
                             onOpenCompleted = { navController.navigate(LoopCastRoute.CompletedDownloads) },
                             onOpenHistory = { navController.navigate(LoopCastRoute.DownloadHistory) },
                             onOpenSettings = { navController.navigate(LoopCastRoute.DownloadSettings) },
+                            onImportFromDevice = { navigateTopLevel(LoopCastRoute.Library) },
                             onPause = downloaderViewModel::pauseDownload,
                             onResume = downloaderViewModel::resumeDownload,
                             onCancel = downloaderViewModel::cancelDownload,
@@ -454,6 +455,8 @@ fun LoopCastAppScaffold(
                             onPasteUrl = downloaderViewModel::pasteUrl,
                             onAnalyze = { downloaderViewModel.analyzeCurrentUrl() },
                             onProceedToQualitySelection = { navController.navigate(LoopCastRoute.QualitySelection) },
+                            onOpenSettings = { navController.navigate(LoopCastRoute.DownloadSettings) },
+                            onImportFromDevice = { navigateTopLevel(LoopCastRoute.Library) },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -570,6 +573,8 @@ fun LoopCastAppScaffold(
                             onDuplicateDetectionChange = downloaderViewModel::updateDuplicateDetection,
                             onAutoImportLibraryChange = downloaderViewModel::updateAutoImportToLibrary,
                             onAutoThumbnailChange = downloaderViewModel::updateAutoGenerateThumbnail,
+                            onSaveFacebookGraphToken = downloaderViewModel::saveFacebookGraphToken,
+                            onSaveCustomBearerToken = downloaderViewModel::saveCustomBearerToken,
                             onBack = { navController.popBackStack() }
                         )
                     }

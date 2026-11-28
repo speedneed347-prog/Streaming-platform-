@@ -59,7 +59,7 @@ class AppContainer(application: Application) {
     )
 
     // Independent Video Downloader Module
-    val downloadPreferencesManager = DownloadPreferencesManager(application)
+    val downloadPreferencesManager = DownloadPreferencesManager(application, credentialCipher)
     val downloadSecurityValidator = DownloadSecurityValidator()
     val downloaderRepository = DownloaderRepositoryImpl(
         dao = database.downloadTaskDao(),
@@ -69,9 +69,15 @@ class AppContainer(application: Application) {
         context = application,
         securityValidator = downloadSecurityValidator
     )
+    private val authorizedTokenProvider = object : com.example.downloader.analyzer.AuthorizedTokenProvider {
+        override suspend fun getFacebookGraphToken(): String? = downloadPreferencesManager.getFacebookGraphToken()
+        override suspend fun getCustomBearerToken(): String? = downloadPreferencesManager.getCustomBearerToken()
+    }
     val urlAnalyzer = UrlAnalyzer(
         securityValidator = downloadSecurityValidator,
-        providerRegistry = ProviderRegistry()
+        providerRegistry = ProviderRegistry(
+            ProviderRegistry.defaultAdapters(tokenProvider = authorizedTokenProvider)
+        )
     )
     val downloadManager = DownloadManager(
         context = application,

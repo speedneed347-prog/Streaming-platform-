@@ -71,6 +71,7 @@ class DirectHttpDownloader(
         targetFile: File,
         allowResume: Boolean,
         knownETag: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
         availableStorageBytesProvider: () -> Long,
         onProgress: suspend (TransferProgressUpdate) -> Unit
     ): DownloadTransferOutcome = withContext(Dispatchers.IO) {
@@ -100,6 +101,7 @@ class DirectHttpDownloader(
         }
 
         val headers = mutableMapOf<String, String>()
+        headers.putAll(extraHeaders)
         if (existingBytes > 0L) {
             headers["Range"] = "bytes=$existingBytes-"
             if (!knownETag.isNullOrBlank()) {
@@ -543,9 +545,18 @@ class DirectHttpDownloader(
         headers: Map<String, String>
     ): Pair<Response, String> {
         var currentUrl = initialUrl
+        val initialOrigin = extractOrigin(initialUrl)
+
         for (hop in 0..MAX_REDIRECTS) {
+            val currentOrigin = extractOrigin(currentUrl)
+            val isHttps = currentUrl.startsWith("https://", ignoreCase = true)
             val builder = Request.Builder().url(currentUrl).get()
-            headers.forEach { (k, v) -> builder.header(k, v) }
+            headers.forEach { (k, v) ->
+                val isAuth = k.equals("Authorization", ignoreCase = true)
+                if (!isAuth || (isHttps && currentOrigin == initialOrigin)) {
+                    builder.header(k, v)
+                }
+            }
             val response = client.newCall(builder.build()).execute()
             if (response.code in REDIRECT_CODES) {
                 val location = response.header("Location")
@@ -562,6 +573,14 @@ class DirectHttpDownloader(
             }
         }
         throw IOException("Exceeded maximum redirect count ($MAX_REDIRECTS).")
+    }
+
+    private fun extractOrigin(url: String): String {
+        return runCatching {
+            val u = URI(url)
+            val port = if (u.port == -1) (if (u.scheme.equals("https", true)) 443 else 80) else u.port
+            "${u.scheme?.lowercase(Locale.US)}://${u.host?.lowercase(Locale.US)}:$port"
+        }.getOrDefault("")
     }
 
     private fun formatBytesSimple(bytes: Long): String {

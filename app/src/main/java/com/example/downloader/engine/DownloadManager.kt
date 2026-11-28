@@ -84,6 +84,14 @@ class DownloadManager(
         onImportToLibrary = { task, saved, settings ->
             importCompletedDownloadToLibrary(task, saved, settings)
         },
+        authHeadersProvider = { url ->
+            val token = preferencesManager.getCustomBearerToken()
+            if (!token.isNullOrBlank() && url.startsWith("https://", ignoreCase = true)) {
+                mapOf("Authorization" to "Bearer $token")
+            } else {
+                emptyMap()
+            }
+        },
         networkGateCheck = { wifiOnly -> checkNetworkGate(wifiOnly) },
         onScheduleDeferredWork = { wifiOnly -> enqueueDeferredWork(wifiOnly) },
         onActiveTransferCountChanged = { activeCount -> syncForegroundService(activeCount) },

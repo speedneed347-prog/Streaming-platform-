@@ -13,12 +13,25 @@ import com.example.downloader.security.DownloadSecurityValidator
 import com.example.downloader.security.SecurityCheckResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+interface AuthorizedTokenProvider {
+    suspend fun getFacebookGraphToken(): String? = null
+    suspend fun getCustomBearerToken(): String? = null
+
+    companion object {
+        val NONE = object : AuthorizedTokenProvider {}
+    }
+}
 
 interface ProviderAdapter {
     val providerName: String
@@ -29,6 +42,7 @@ interface ProviderAdapter {
 
 /**
  * Safely follows HTTP redirects manually while validating every hop against SSRF and downgrade rules.
+ * Strips sensitive Authorization headers if redirecting to a different origin or non-HTTPS endpoint.
  */
 internal object SafeHttpHelper {
     private const val MAX_REDIRECTS = 5
@@ -38,12 +52,22 @@ internal object SafeHttpHelper {
         validator: DownloadSecurityValidator,
         initialUrl: String,
         method: String = "GET",
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        allowHttpAuthForTests: Boolean = false
     ): Pair<Response, String> {
         var currentUrl = initialUrl
+        val initialOrigin = extractOrigin(initialUrl)
+
         for (hop in 0..MAX_REDIRECTS) {
+            val currentOrigin = extractOrigin(currentUrl)
+            val isHttps = currentUrl.startsWith("https://", ignoreCase = true)
             val reqBuilder = Request.Builder().url(currentUrl)
-            headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+            headers.forEach { (k, v) ->
+                val isAuth = k.equals("Authorization", ignoreCase = true)
+                if (!isAuth || ((isHttps || allowHttpAuthForTests) && currentOrigin == initialOrigin)) {
+                    reqBuilder.header(k, v)
+                }
+            }
             if (method == "HEAD") reqBuilder.head() else reqBuilder.get()
 
             val response = client.newCall(reqBuilder.build()).execute()
@@ -63,6 +87,208 @@ internal object SafeHttpHelper {
         }
         throw IllegalStateException("Too many HTTP redirects (exceeded $MAX_REDIRECTS).")
     }
+
+    private fun extractOrigin(url: String): String {
+        return runCatching {
+            val u = URI(url)
+            val port = if (u.port == -1) (if (u.scheme.equals("https", true)) 443 else 80) else u.port
+            "${u.scheme?.lowercase(Locale.US)}://${u.host?.lowercase(Locale.US)}:$port"
+        }.getOrDefault("")
+    }
+}
+
+/**
+ * Official Meta (Facebook) Graph API adapter for videos owned by the user or managed on authorized
+ * Facebook Pages. Uses the official Graph API endpoint (`/{video_id}?fields=id,title,length,source`)
+ * with the user's Keystore-encrypted Meta OAuth Access Token. Never scrapes Facebook HTML pages.
+ */
+class FacebookGraphApiAdapter(
+    private val tokenProvider: AuthorizedTokenProvider = AuthorizedTokenProvider.NONE,
+    private val graphApiBaseUrl: String = "https://graph.facebook.com/v20.0",
+    private val enableNativeMediaProbe: Boolean = true,
+    private val allowHttpAuthForTests: Boolean = false
+) : ProviderAdapter {
+    override val providerName: String = "Facebook"
+    override val priority: Int = 8
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    override fun canHandle(url: String, host: String): Boolean {
+        val h = host.lowercase(Locale.US)
+        val isFacebookHost = h == "facebook.com" || h.endsWith(".facebook.com") || h == "fb.watch"
+        if (!isFacebookHost) return false
+        val path = runCatching { URI(url).path.orEmpty().lowercase(Locale.US) }.getOrDefault("")
+        return !listOf(".mp4", ".webm", ".mkv", ".mov", ".m3u8").any { path.endsWith(it) }
+    }
+
+    override suspend fun analyze(
+        url: String,
+        client: OkHttpClient,
+        securityValidator: DownloadSecurityValidator
+    ): UrlAnalysisResult = withContext(Dispatchers.IO) {
+        val videoId = extractFacebookVideoId(url)
+            ?: return@withContext UrlAnalysisResult.Unsupported(
+                providerName = "Facebook",
+                reason = "Could not identify a numeric Facebook Video ID in this URL.",
+                guidance = "Use a full Facebook video link containing the video ID (for example facebook.com/page/videos/123456789 or facebook.com/watch/?v=123456789), and add your official Meta Graph API Access Token in Download Settings for videos you own or manage."
+            )
+
+        val token = tokenProvider.getFacebookGraphToken()
+        if (token.isNullOrBlank()) {
+            return@withContext UrlAnalysisResult.Unsupported(
+                providerName = "Facebook",
+                reason = "Facebook Graph API Access Token is not configured yet.",
+                guidance = "LoopCast Live does not scrape Facebook pages. To download videos you own or manage on your Facebook Page, configure your official Meta Graph API Access Token in Download Settings → Authorized Provider Access."
+            )
+        }
+
+        val apiUrl = "${graphApiBaseUrl.trimEnd('/')}/$videoId?fields=id,title,description,length,source"
+        if (securityValidator.validateUrl(apiUrl) is SecurityCheckResult.Blocked) {
+            return@withContext UrlAnalysisResult.Error("Blocked unsafe Graph API endpoint.")
+        }
+
+        try {
+            val (response, _) = SafeHttpHelper.executeWithSafeRedirects(
+                client = client,
+                validator = securityValidator,
+                initialUrl = apiUrl,
+                method = "GET",
+                headers = mapOf("Authorization" to "Bearer $token"),
+                allowHttpAuthForTests = allowHttpAuthForTests
+            )
+            response.use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val apiErr = runCatching {
+                        json.parseToJsonElement(body).jsonObject["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                    }.getOrNull()
+                    return@withContext UrlAnalysisResult.Unsupported(
+                        providerName = "Facebook",
+                        reason = apiErr ?: "Meta Graph API denied access (HTTP ${resp.code}).",
+                        guidance = "Verify your Meta Graph API token is active and has owner/Page admin permissions (pages_read_engagement / user_videos) for video ID $videoId."
+                    )
+                }
+
+                val obj = json.parseToJsonElement(body).jsonObject
+                val sourceUrl = obj["source"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    ?: return@withContext UrlAnalysisResult.Unsupported(
+                        providerName = "Facebook",
+                        reason = "Meta Graph API did not return a downloadable source stream for video $videoId.",
+                        guidance = "Meta only provides the direct 'source' field for videos owned by your authenticated account or a Facebook Page you administer."
+                    )
+
+                val title = obj["title"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    ?: obj["description"]?.jsonPrimitive?.content?.take(60)?.takeIf { it.isNotBlank() }
+                    ?: "Facebook_Video_$videoId"
+                val lengthSec = obj["length"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+
+                val directResult = DirectMediaProviderAdapter(
+                    customProviderName = "Facebook Graph API (Authorized)",
+                    urlTypeOverride = AnalyzedUrlType.AUTHORIZED_PROVIDER,
+                    enableNativeMediaProbe = enableNativeMediaProbe
+                ).analyze(sourceUrl, client, securityValidator)
+
+                if (directResult is UrlAnalysisResult.Success) {
+                    directResult.copy(
+                        title = title,
+                        sourceUrl = url,
+                        durationMs = if (directResult.durationMs > 0L) directResult.durationMs else (lengthSec * 1000.0).toLong(),
+                        notes = "Authorized via official Meta Graph API (Video ID $videoId). ${directResult.notes.orEmpty()}".trim()
+                    )
+                } else {
+                    directResult
+                }
+            }
+        } catch (se: SecurityException) {
+            UrlAnalysisResult.Error(se.message ?: "Blocked unsafe Facebook API redirect.")
+        } catch (e: Exception) {
+            UrlAnalysisResult.Error("Facebook Graph API request failed: ${e.message ?: "network error"}")
+        }
+    }
+
+    companion object {
+        fun extractFacebookVideoId(url: String): String? {
+            val patterns = listOf(
+                Regex("""/videos/(?:[^/]+/)?(\d{6,})"""),
+                Regex("""/reel/(\d{6,})"""),
+                Regex("""[?&]v=(\d{6,})"""),
+                Regex("""[?&]video_id=(\d{6,})""")
+            )
+            for (regex in patterns) {
+                val id = regex.find(url)?.groupValues?.getOrNull(1)
+                if (!id.isNullOrBlank()) return id
+            }
+            return null
+        }
+    }
+}
+
+/**
+ * Authorized Cloud-Share Link adapter for videos shared directly by owners on Google Drive or Dropbox.
+ * Normalizes viewer links into direct authorized download URLs and inspects actual media headers.
+ */
+class CloudShareMediaAdapter(
+    private val enableNativeMediaProbe: Boolean = true
+) : ProviderAdapter {
+    override val providerName: String = "Authorized Cloud Share"
+    override val priority: Int = 15
+
+    override fun canHandle(url: String, host: String): Boolean {
+        val h = host.lowercase(Locale.US)
+        return h == "drive.google.com" ||
+            h == "drive.usercontent.google.com" ||
+            h == "dropbox.com" ||
+            h.endsWith(".dropbox.com") ||
+            h == "dl.dropboxusercontent.com"
+    }
+
+    override suspend fun analyze(
+        url: String,
+        client: OkHttpClient,
+        securityValidator: DownloadSecurityValidator
+    ): UrlAnalysisResult {
+        val (normalizedUrl, label) = normalizeCloudShareUrl(url)
+            ?: return UrlAnalysisResult.Error("Could not resolve a direct download link from this cloud share URL.")
+
+        val result = DirectMediaProviderAdapter(
+            customProviderName = label,
+            urlTypeOverride = AnalyzedUrlType.AUTHORIZED_PROVIDER,
+            enableNativeMediaProbe = enableNativeMediaProbe
+        ).analyze(normalizedUrl, client, securityValidator)
+
+        return if (result is UrlAnalysisResult.Success) {
+            result.copy(sourceUrl = url)
+        } else {
+            result
+        }
+    }
+
+    companion object {
+        fun normalizeCloudShareUrl(rawUrl: String): Pair<String, String>? {
+            val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
+            val host = uri.host?.lowercase(Locale.US).orEmpty()
+            return when {
+                host == "drive.google.com" -> {
+                    val fileId = Regex("""/file/d/([A-Za-z0-9_\-]+)""").find(rawUrl)?.groupValues?.getOrNull(1)
+                        ?: Regex("""[?&]id=([A-Za-z0-9_\-]+)""").find(rawUrl)?.groupValues?.getOrNull(1)
+                        ?: return null
+                    "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t" to "Google Drive (Authorized Share)"
+                }
+                host == "drive.usercontent.google.com" -> rawUrl to "Google Drive (Authorized Share)"
+                host == "dropbox.com" || host.endsWith(".dropbox.com") -> {
+                    val updated = when {
+                        rawUrl.contains("dl=0", ignoreCase = true) -> rawUrl.replace(Regex("dl=0", RegexOption.IGNORE_CASE), "dl=1")
+                        rawUrl.contains("dl=1", ignoreCase = true) -> rawUrl
+                        rawUrl.contains("?") -> "$rawUrl&dl=1"
+                        else -> "$rawUrl?dl=1"
+                    }
+                    updated to "Dropbox (Authorized Share)"
+                }
+                host == "dl.dropboxusercontent.com" -> rawUrl to "Dropbox (Authorized Share)"
+                else -> null
+            }
+        }
+    }
 }
 
 /**
@@ -71,11 +297,10 @@ internal object SafeHttpHelper {
  */
 class RestrictedPlatformGuardAdapter : ProviderAdapter {
     override val providerName: String = "Restricted Platform Guard"
-    override val priority: Int = 10
+    override val priority: Int = 25
 
     private val restrictedPlatforms: List<Pair<List<String>, String>> = listOf(
         listOf("youtube.com", "youtu.be", "music.youtube.com") to "YouTube",
-        listOf("facebook.com", "fb.watch", "m.facebook.com") to "Facebook",
         listOf("instagram.com", "instagr.am") to "Instagram",
         listOf("tiktok.com", "vm.tiktok.com") to "TikTok",
         listOf("netflix.com", "disneyplus.com", "hulu.com", "primevideo.com", "max.com") to "DRM Streaming Service",
@@ -102,10 +327,16 @@ class RestrictedPlatformGuardAdapter : ProviderAdapter {
             domains.any { d -> host == d || host.endsWith(".$d") }
         }?.second ?: "Protected Platform"
 
+        val guidance = if (platform == "YouTube") {
+            "YouTube's Terms of Service and Google Play Policy prohibit scraping watch pages, even for videos you own. Export your video from YouTube Studio or Google Takeout (or ask the owner for a direct/Google Drive/Dropbox link), then tap 'Import Video from Device' to load it directly into Loop Studio."
+        } else {
+            "This platform does not provide an authorized direct download API for webpage URLs. Ask the video owner for a direct MP4/WebM link, Google Drive/Dropbox share link, or import the exported file directly from your device into Loop Studio."
+        }
+
         return UrlAnalysisResult.Unsupported(
             providerName = platform,
-            reason = "$platform webpage links cannot be downloaded directly because of platform access rules and content protection.",
-            guidance = "Use a direct authorized media URL (.mp4, .webm, .mov, .mkv), an unencrypted HLS (.m3u8) stream you are authorized to download, or an official export link for media you own."
+            reason = "$platform webpage links cannot be downloaded directly due to platform API restrictions and Google Play policy.",
+            guidance = guidance
         )
     }
 
@@ -375,7 +606,8 @@ class OpenMediaProviderAdapter : ProviderAdapter {
 class DirectMediaProviderAdapter(
     private val customProviderName: String = "Direct Media URL",
     private val urlTypeOverride: AnalyzedUrlType? = null,
-    private val enableNativeMediaProbe: Boolean = true
+    private val enableNativeMediaProbe: Boolean = true,
+    private val tokenProvider: AuthorizedTokenProvider = AuthorizedTokenProvider.NONE
 ) : ProviderAdapter {
     override val providerName: String = customProviderName
     override val priority: Int = 100
@@ -388,7 +620,13 @@ class DirectMediaProviderAdapter(
         securityValidator: DownloadSecurityValidator
     ): UrlAnalysisResult = withContext(Dispatchers.IO) {
         try {
-            val probe = probeRemoteHeaders(url, client, securityValidator)
+            val bearerToken = tokenProvider.getCustomBearerToken()
+            val authHeaders = if (!bearerToken.isNullOrBlank() && url.startsWith("https://", ignoreCase = true)) {
+                mapOf("Authorization" to "Bearer $bearerToken")
+            } else {
+                emptyMap()
+            }
+            val probe = probeRemoteHeaders(url, client, securityValidator, authHeaders)
                 ?: return@withContext UrlAnalysisResult.Error("Unable to access remote media headers.")
 
             if (probe.errorMessage != null) {
@@ -496,13 +734,15 @@ class DirectMediaProviderAdapter(
     private fun probeRemoteHeaders(
         url: String,
         client: OkHttpClient,
-        validator: DownloadSecurityValidator
+        validator: DownloadSecurityValidator,
+        extraHeaders: Map<String, String> = emptyMap()
     ): HeaderProbeResult? {
         val (headResp, headFinalUrl) = SafeHttpHelper.executeWithSafeRedirects(
             client = client,
             validator = validator,
             initialUrl = url,
-            method = "HEAD"
+            method = "HEAD",
+            headers = extraHeaders
         )
         headResp.use { resp ->
             if (resp.isSuccessful) {
@@ -520,7 +760,7 @@ class DirectMediaProviderAdapter(
             }
             if (resp.code == 401 || resp.code == 403) {
                 // Retry with Range GET in case HEAD is simply forbidden by signed URL (common on S3/GCS)
-                val rangeResult = probeWithRangeGet(url, client, validator)
+                val rangeResult = probeWithRangeGet(url, client, validator, extraHeaders)
                 if (rangeResult != null && rangeResult.errorMessage == null) return rangeResult
                 return HeaderProbeResult(
                     finalUrl = headFinalUrl,
@@ -528,7 +768,7 @@ class DirectMediaProviderAdapter(
                 )
             }
             if (resp.code == 405 || resp.code == 501) {
-                return probeWithRangeGet(url, client, validator)
+                return probeWithRangeGet(url, client, validator, extraHeaders)
             }
             if (resp.code == 404 || resp.code == 410) {
                 return HeaderProbeResult(
@@ -546,14 +786,16 @@ class DirectMediaProviderAdapter(
     private fun probeWithRangeGet(
         url: String,
         client: OkHttpClient,
-        validator: DownloadSecurityValidator
+        validator: DownloadSecurityValidator,
+        extraHeaders: Map<String, String> = emptyMap()
     ): HeaderProbeResult? {
+        val reqHeaders = extraHeaders + ("Range" to "bytes=0-1")
         val (resp, finalUrl) = SafeHttpHelper.executeWithSafeRedirects(
             client = client,
             validator = validator,
             initialUrl = url,
             method = "GET",
-            headers = mapOf("Range" to "bytes=0-1")
+            headers = reqHeaders
         )
         resp.use { r ->
             if (!r.isSuccessful && r.code != 206) {
@@ -735,11 +977,22 @@ class ProviderRegistry(
     }
 
     companion object {
-        fun defaultAdapters(enableNativeMediaProbe: Boolean = true): List<ProviderAdapter> = listOf(
-            RestrictedPlatformGuardAdapter(),
+        fun defaultAdapters(
+            enableNativeMediaProbe: Boolean = true,
+            tokenProvider: AuthorizedTokenProvider = AuthorizedTokenProvider.NONE
+        ): List<ProviderAdapter> = listOf(
+            FacebookGraphApiAdapter(
+                tokenProvider = tokenProvider,
+                enableNativeMediaProbe = enableNativeMediaProbe
+            ),
+            CloudShareMediaAdapter(enableNativeMediaProbe = enableNativeMediaProbe),
             HlsAuthorizedManifestAdapter(),
+            RestrictedPlatformGuardAdapter(),
             OpenMediaProviderAdapter(),
-            DirectMediaProviderAdapter(enableNativeMediaProbe = enableNativeMediaProbe)
+            DirectMediaProviderAdapter(
+                enableNativeMediaProbe = enableNativeMediaProbe,
+                tokenProvider = tokenProvider
+            )
         )
     }
 }

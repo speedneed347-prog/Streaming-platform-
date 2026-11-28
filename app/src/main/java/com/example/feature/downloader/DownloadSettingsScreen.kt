@@ -33,21 +33,28 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.downloader.model.DownloaderSettings
 import com.example.downloader.model.StorageInfo
 import com.example.ui.theme.FacebookBlue
 import com.example.ui.theme.FacebookBlueSoft
+import com.example.ui.theme.StatusConnectedGreen
 import com.example.ui.theme.StudioBackground
 import com.example.ui.theme.StudioOutline
 import com.example.ui.theme.StudioSurface
@@ -69,8 +76,12 @@ fun DownloadSettingsScreen(
     onDuplicateDetectionChange: (Boolean) -> Unit,
     onAutoImportLibraryChange: (Boolean) -> Unit,
     onAutoThumbnailChange: (Boolean) -> Unit,
+    onSaveFacebookGraphToken: (String?) -> Unit,
+    onSaveCustomBearerToken: (String?) -> Unit,
     onBack: () -> Unit
 ) {
+    var fbTokenDraft by remember { mutableStateOf("") }
+    var customBearerDraft by remember { mutableStateOf("") }
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -264,6 +275,115 @@ fun DownloadSettingsScreen(
                         onCheckedChange = onAutoThumbnailChange,
                         testTag = "setting_auto_thumbnail"
                     )
+                }
+            }
+
+            // Authorized Provider Access (Official Meta Graph API & Owner HTTPS Bearer Token)
+            item {
+                SettingsSectionCard(title = "Authorized Provider Access (Owned Media)") {
+                    Text(
+                        text = "Facebook Graph API Access Token",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = if (settings.hasFacebookGraphToken) {
+                            "Status: Configured (encrypted with Android Keystore). Used only with official graph.facebook.com for videos you own or Pages you manage."
+                        } else {
+                            "Optional: Add your official Meta Graph API User/Page Access Token to download Facebook videos you own or administer without scraping."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (settings.hasFacebookGraphToken) StatusConnectedGreen else TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = fbTokenDraft,
+                        onValueChange = { fbTokenDraft = it },
+                        placeholder = { Text("Paste Meta Graph API Access Token", color = TextMuted) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("setting_fb_graph_token_input")
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                if (fbTokenDraft.isNotBlank()) {
+                                    onSaveFacebookGraphToken(fbTokenDraft)
+                                    fbTokenDraft = ""
+                                }
+                            },
+                            enabled = fbTokenDraft.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("setting_save_fb_token")
+                        ) {
+                            Text("Save Token")
+                        }
+                        if (settings.hasFacebookGraphToken) {
+                            OutlinedButton(
+                                onClick = { onSaveFacebookGraphToken(null) },
+                                modifier = Modifier.testTag("setting_clear_fb_token")
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = StudioOutline)
+
+                    Text(
+                        text = "Custom Authorized Media Bearer Token",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = if (settings.hasCustomBearerToken) {
+                            "Status: Configured (encrypted with Android Keystore). Sent strictly over HTTPS to the initial host and stripped on cross-origin redirects."
+                        } else {
+                            "Optional: Bearer token for your own private HTTPS media server, CMS, or authorized cloud endpoint."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (settings.hasCustomBearerToken) StatusConnectedGreen else TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = customBearerDraft,
+                        onValueChange = { customBearerDraft = it },
+                        placeholder = { Text("Paste HTTPS Bearer Token", color = TextMuted) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("setting_custom_bearer_input")
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                if (customBearerDraft.isNotBlank()) {
+                                    onSaveCustomBearerToken(customBearerDraft)
+                                    customBearerDraft = ""
+                                }
+                            },
+                            enabled = customBearerDraft.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("setting_save_custom_bearer")
+                        ) {
+                            Text("Save Token")
+                        }
+                        if (settings.hasCustomBearerToken) {
+                            OutlinedButton(
+                                onClick = { onSaveCustomBearerToken(null) },
+                                modifier = Modifier.testTag("setting_clear_custom_bearer")
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
                 }
             }
         }

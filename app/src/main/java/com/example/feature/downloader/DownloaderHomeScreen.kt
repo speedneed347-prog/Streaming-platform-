@@ -92,6 +92,7 @@ fun DownloaderHomeScreen(
     onOpenCompleted: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit,
+    onImportFromDevice: () -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onCancel: (String) -> Unit,
@@ -300,9 +301,9 @@ fun DownloaderHomeScreen(
                                         colors = CardDefaults.cardColors(containerColor = StatusWarningContainer),
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Text(
-                                                text = "${analysisState.result.providerName}: Unsupported",
+                                                text = "${analysisState.result.providerName}: Authorization Required",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = StatusWarningAmber,
                                                 fontWeight = FontWeight.Bold
@@ -317,6 +318,22 @@ fun DownloaderHomeScreen(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = TextSecondary
                                             )
+                                            if (analysisState.result.providerName.equals("Facebook", ignoreCase = true)) {
+                                                Button(
+                                                    onClick = onOpenSettings,
+                                                    colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue),
+                                                    modifier = Modifier.testTag("unsupported_configure_fb_token")
+                                                ) {
+                                                    Text("Configure Facebook Graph API Token")
+                                                }
+                                            } else {
+                                                OutlinedButton(
+                                                    onClick = onImportFromDevice,
+                                                    modifier = Modifier.testTag("unsupported_import_device_video")
+                                                ) {
+                                                    Text("Import Exported Video from Device")
+                                                }
+                                            }
                                         }
                                     }
                                 }

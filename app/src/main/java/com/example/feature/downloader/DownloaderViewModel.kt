@@ -364,6 +364,28 @@ class DownloaderViewModel(
         viewModelScope.launch { downloadManager.preferencesManager.updateAutoGenerateThumbnail(enabled) }
     }
 
+    fun saveFacebookGraphToken(rawToken: String?) {
+        viewModelScope.launch {
+            downloadManager.preferencesManager.saveFacebookGraphToken(rawToken)
+            _snackbarMessage.value = if (rawToken.isNullOrBlank()) {
+                "Facebook Graph API token cleared."
+            } else {
+                "Facebook Graph API token saved (encrypted with Android Keystore)."
+            }
+        }
+    }
+
+    fun saveCustomBearerToken(rawToken: String?) {
+        viewModelScope.launch {
+            downloadManager.preferencesManager.saveCustomBearerToken(rawToken)
+            _snackbarMessage.value = if (rawToken.isNullOrBlank()) {
+                "Custom Bearer token cleared."
+            } else {
+                "Custom HTTPS Bearer token saved (encrypted with Android Keystore)."
+            }
+        }
+    }
+
     fun updateCustomStorageFolder(treeUri: Uri?) {
         viewModelScope.launch {
             if (treeUri == null) {

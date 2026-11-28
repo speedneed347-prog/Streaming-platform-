@@ -60,6 +60,7 @@ class DownloadQueueManager(
     private val finalizeFile: suspend (stagingFile: File, fileName: String, mimeType: String, settings: DownloaderSettings) -> SavedMediaLocation,
     private val muxStreams: suspend (videoFile: File, audioFile: File, outputFile: File) -> File,
     private val onImportToLibrary: suspend (task: DownloadTask, saved: SavedMediaLocation, settings: DownloaderSettings) -> LibraryImportOutcome,
+    private val authHeadersProvider: suspend (url: String) -> Map<String, String> = { emptyMap() },
     private val networkGateCheck: (wifiOnly: Boolean) -> NetworkGateStatus = { NetworkGateStatus.READY },
     private val onScheduleDeferredWork: (wifiOnly: Boolean) -> Unit = {},
     private val onActiveTransferCountChanged: (Int) -> Unit = {},
@@ -389,11 +390,13 @@ class DownloadQueueManager(
         )
 
         try {
+            val extraHeaders = authHeadersProvider(initialTask.downloadUrl)
             val primaryOutcome = downloader.downloadFile(
                 url = initialTask.downloadUrl,
                 targetFile = stagingFile,
                 allowResume = initialTask.downloadedBytes > 0L && stagingFile.exists(),
                 knownETag = initialTask.eTag,
+                extraHeaders = extraHeaders,
                 availableStorageBytesProvider = availableStorageBytesProvider,
                 onProgress = { update ->
                     latestDownloaded = update.downloadedBytes

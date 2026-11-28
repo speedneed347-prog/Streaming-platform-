@@ -8,14 +8,20 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.core.security.AndroidKeystoreCredentialCipher
+import com.example.core.security.CredentialCipher
 import com.example.downloader.model.DownloadTask
 import com.example.downloader.model.DownloaderSettings
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.downloaderDataStore: DataStore<Preferences> by preferencesDataStore(name = "loopcast_downloader_prefs")
 
-class DownloadPreferencesManager(private val context: Context) {
+class DownloadPreferencesManager(
+    private val context: Context,
+    private val credentialCipher: CredentialCipher = AndroidKeystoreCredentialCipher()
+) {
 
     private object Keys {
         val MAX_CONCURRENT = intPreferencesKey("dl_max_concurrent")
@@ -28,6 +34,8 @@ class DownloadPreferencesManager(private val context: Context) {
         val DUPLICATE_DETECTION = booleanPreferencesKey("dl_duplicate_detection")
         val AUTO_IMPORT_LIBRARY = booleanPreferencesKey("dl_auto_import_library")
         val AUTO_GENERATE_THUMB = booleanPreferencesKey("dl_auto_generate_thumbnail")
+        val FB_GRAPH_TOKEN_ENC = stringPreferencesKey("dl_fb_graph_token_enc")
+        val CUSTOM_BEARER_TOKEN_ENC = stringPreferencesKey("dl_custom_bearer_token_enc")
     }
 
     val settingsFlow: Flow<DownloaderSettings> = context.downloaderDataStore.data.map { prefs ->
@@ -41,7 +49,9 @@ class DownloadPreferencesManager(private val context: Context) {
             storageFolderDisplay = prefs[Keys.STORAGE_FOLDER_DISPLAY] ?: DownloadTask.DEFAULT_FOLDER_DISPLAY,
             duplicateDetectionEnabled = prefs[Keys.DUPLICATE_DETECTION] ?: true,
             autoImportToLibrary = prefs[Keys.AUTO_IMPORT_LIBRARY] ?: true,
-            autoGenerateThumbnail = prefs[Keys.AUTO_GENERATE_THUMB] ?: true
+            autoGenerateThumbnail = prefs[Keys.AUTO_GENERATE_THUMB] ?: true,
+            hasFacebookGraphToken = !prefs[Keys.FB_GRAPH_TOKEN_ENC].isNullOrBlank(),
+            hasCustomBearerToken = !prefs[Keys.CUSTOM_BEARER_TOKEN_ENC].isNullOrBlank()
         )
     }
 
@@ -87,5 +97,39 @@ class DownloadPreferencesManager(private val context: Context) {
 
     suspend fun updateAutoGenerateThumbnail(enabled: Boolean) {
         context.downloaderDataStore.edit { it[Keys.AUTO_GENERATE_THUMB] = enabled }
+    }
+
+    suspend fun saveFacebookGraphToken(rawToken: String?) {
+        val trimmed = rawToken?.trim().orEmpty()
+        context.downloaderDataStore.edit { prefs ->
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.FB_GRAPH_TOKEN_ENC)
+            } else {
+                prefs[Keys.FB_GRAPH_TOKEN_ENC] = credentialCipher.encrypt(trimmed)
+            }
+        }
+    }
+
+    suspend fun getFacebookGraphToken(): String? {
+        val enc = context.downloaderDataStore.data.first()[Keys.FB_GRAPH_TOKEN_ENC]
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching { credentialCipher.decrypt(enc) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun saveCustomBearerToken(rawToken: String?) {
+        val trimmed = rawToken?.trim().orEmpty()
+        context.downloaderDataStore.edit { prefs ->
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.CUSTOM_BEARER_TOKEN_ENC)
+            } else {
+                prefs[Keys.CUSTOM_BEARER_TOKEN_ENC] = credentialCipher.encrypt(trimmed)
+            }
+        }
+    }
+
+    suspend fun getCustomBearerToken(): String? {
+        val enc = context.downloaderDataStore.data.first()[Keys.CUSTOM_BEARER_TOKEN_ENC]
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching { credentialCipher.decrypt(enc) }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 }

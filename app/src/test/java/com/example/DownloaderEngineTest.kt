@@ -1,6 +1,9 @@
 package com.example
 
 import com.example.domain.model.VideoSource
+import com.example.downloader.analyzer.AuthorizedTokenProvider
+import com.example.downloader.analyzer.CloudShareMediaAdapter
+import com.example.downloader.analyzer.FacebookGraphApiAdapter
 import com.example.downloader.analyzer.ProviderRegistry
 import com.example.downloader.analyzer.UrlAnalyzer
 import com.example.downloader.data.DownloaderRepository
@@ -487,6 +490,69 @@ class DownloaderEngineTest {
         assertEquals(1, allHistory.count { it.status == DownloadStatus.COMPLETED })
         assertEquals(1, allHistory.count { it.status == DownloadStatus.FAILED })
         assertEquals(1, allHistory.count { it.status == DownloadStatus.CANCELLED })
+    }
+
+    @Test
+    fun facebookGraphApiAdapterExtractsIdRequiresTokenAndDownloadsAuthorizedOwnedVideo() = runBlocking {
+        assertEquals("9876543210", FacebookGraphApiAdapter.extractFacebookVideoId("https://www.facebook.com/mypage/videos/9876543210/"))
+        assertEquals("1122334455", FacebookGraphApiAdapter.extractFacebookVideoId("https://m.facebook.com/watch/?v=1122334455"))
+        assertEquals("5566778899", FacebookGraphApiAdapter.extractFacebookVideoId("https://www.facebook.com/reel/5566778899"))
+
+        // Without token, returns transparent Unsupported with setup guidance (never scrapes)
+        val noTokenAnalyzer = UrlAnalyzer(
+            securityValidator = DownloadSecurityValidator(allowLoopbackForTests = true),
+            providerRegistry = ProviderRegistry(ProviderRegistry.defaultAdapters(enableNativeMediaProbe = false))
+        )
+        val missingTokenResult = noTokenAnalyzer.analyze("https://www.facebook.com/mypage/videos/9876543210/")
+        assertTrue(missingTokenResult is UrlAnalysisResult.Unsupported)
+        assertEquals("Facebook", (missingTokenResult as UrlAnalysisResult.Unsupported).providerName)
+
+        // With authorized token, resolves official Graph API JSON 'source' stream and downloads cleanly
+        val mp4Bytes = makeMp4Payload(128 * 1024)
+        val mediaServer = startServer(mp4Bytes, "video/mp4", supportsRange = true)
+        val mediaUrl = "http://127.0.0.1:${mediaServer.port}/owned_fb_video.mp4"
+        val jsonBody = """{"id":"9876543210","title":"Owned Page Live Clip","length":42.5,"source":"$mediaUrl"}"""
+        val apiServer = startServer(jsonBody.toByteArray(Charsets.UTF_8), "application/json", supportsRange = false)
+
+        val tokenProvider = object : AuthorizedTokenProvider {
+            override suspend fun getFacebookGraphToken(): String = "EAAG_TEST_AUTHORIZED_TOKEN"
+        }
+        val validator = DownloadSecurityValidator(allowLoopbackForTests = true)
+        val fbAdapter = FacebookGraphApiAdapter(
+            tokenProvider = tokenProvider,
+            graphApiBaseUrl = "http://127.0.0.1:${apiServer.port}",
+            enableNativeMediaProbe = false,
+            allowHttpAuthForTests = true
+        )
+        val analyzer = UrlAnalyzer(
+            securityValidator = validator,
+            providerRegistry = ProviderRegistry(listOf(fbAdapter) + ProviderRegistry.defaultAdapters(enableNativeMediaProbe = false))
+        )
+
+        val result = analyzer.analyze("https://www.facebook.com/mypage/videos/9876543210/")
+        assertTrue("Expected Success from authorized Graph API, got $result", result is UrlAnalysisResult.Success)
+        val success = result as UrlAnalysisResult.Success
+        assertEquals("Owned Page Live Clip", success.title)
+        assertEquals(mediaUrl, success.formats.first().videoUrl)
+        assertEquals(42_500L, success.durationMs)
+    }
+
+    @Test
+    fun cloudShareAdapterNormalizesGoogleDriveAndDropboxOwnerLinks() {
+        val driveNormalized = CloudShareMediaAdapter.normalizeCloudShareUrl(
+            "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view?usp=sharing"
+        )
+        assertNotNull(driveNormalized)
+        assertEquals(
+            "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOpQr&export=download&confirm=t",
+            driveNormalized!!.first
+        )
+
+        val dropboxNormalized = CloudShareMediaAdapter.normalizeCloudShareUrl(
+            "https://www.dropbox.com/s/xyz123/owner_video.mp4?dl=0"
+        )
+        assertNotNull(dropboxNormalized)
+        assertEquals("https://www.dropbox.com/s/xyz123/owner_video.mp4?dl=1", dropboxNormalized!!.first)
     }
 
     private data class TestHarness(

@@ -167,7 +167,9 @@ data class DownloaderSettings(
     val storageFolderDisplay: String = DownloadTask.DEFAULT_FOLDER_DISPLAY,
     val duplicateDetectionEnabled: Boolean = true,
     val autoImportToLibrary: Boolean = true,
-    val autoGenerateThumbnail: Boolean = true
+    val autoGenerateThumbnail: Boolean = true,
+    val hasFacebookGraphToken: Boolean = false,
+    val hasCustomBearerToken: Boolean = false
 )
 
 data class StorageInfo(

@@ -70,6 +70,8 @@ fun UrlAnalyzerScreen(
     onPasteUrl: (String?) -> Unit,
     onAnalyze: () -> Unit,
     onProceedToQualitySelection: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onImportFromDevice: () -> Unit,
     onBack: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -165,11 +167,12 @@ fun UrlAnalyzerScreen(
                             shape = RoundedCornerShape(16.dp)
                         ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Supported Sources", style = MaterialTheme.typography.titleSmall, color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                                Text("• Direct MP4, WebM, MOV, MKV video files", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                                Text("• Unencrypted authorized HLS (.m3u8) VOD playlists", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                                Text("• Open media hosts & user-owned signed cloud links (GCS, S3, Wikimedia, Archive.org)", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-                                Text("• DRM-protected or restricted social platforms are transparently blocked without scraping.", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                Text("Supported Authorized Sources", style = MaterialTheme.typography.titleSmall, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("• Direct MP4, WebM, MOV, MKV video URLs (including HTTPS Bearer-protected servers)", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                Text("• Facebook videos you own or manage via official Meta Graph API Access Token", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                Text("• Owner-shared Google Drive & Dropbox video links", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                Text("• Unencrypted authorized HLS (.m3u8) VOD playlists & cloud storage (GCS, S3, Wikimedia, Archive.org)", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                Text("• For YouTube / Instagram / TikTok videos you own, export via the platform's official export (e.g. YouTube Studio / Takeout) and import into Media Library.", style = MaterialTheme.typography.labelSmall, color = TextMuted)
                             }
                         }
                     }
@@ -267,6 +270,18 @@ fun UrlAnalyzerScreen(
                                 }
                                 Text(analysisState.result.reason, style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
                                 Text(analysisState.result.guidance, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                if (analysisState.result.providerName.equals("Facebook", ignoreCase = true)) {
+                                    Button(
+                                        onClick = onOpenSettings,
+                                        colors = ButtonDefaults.buttonColors(containerColor = FacebookBlue)
+                                    ) {
+                                        Text("Configure Facebook Graph API Token")
+                                    }
+                                } else {
+                                    OutlinedButton(onClick = onImportFromDevice) {
+                                        Text("Import Exported Video from Device")
+                                    }
+                                }
                             }
                         }
                     }
