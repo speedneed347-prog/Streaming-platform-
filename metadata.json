@@ -1,0 +1,6 @@
+{
+  "name": "LoopCast Live",
+  "description": "Multi-platform infinite video loop and live RTMP/RTMPS streaming encoder for YouTube Live, Facebook Live, and custom RTMP destinations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
