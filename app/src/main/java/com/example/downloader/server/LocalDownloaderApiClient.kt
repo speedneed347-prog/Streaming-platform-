@@ -1,6 +1,7 @@
 package com.example.downloader.server
 
 import com.example.downloader.model.ApiStatusResponse
+import com.example.downloader.model.DiagnosticsReport
 import com.example.downloader.model.DownloadEventDto
 import com.example.downloader.model.DownloadTaskDto
 import com.example.downloader.model.EngineHealthStatus
@@ -9,6 +10,7 @@ import com.example.downloader.model.ExtractApiRequest
 import com.example.downloader.model.ExtractedFormat
 import com.example.downloader.model.ExtractedMediaInfo
 import com.example.downloader.model.PlaylistApiRequest
+import com.example.downloader.model.ServerHealthResponse
 import com.example.downloader.model.StorageInfoDto
 import com.example.downloader.model.UniversalDownloadRequest
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +37,7 @@ class LocalDownloaderApiClient(
     private val server: LocalDownloaderHttpServer,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 ) {
@@ -52,6 +54,48 @@ class LocalDownloaderApiClient(
             .url(url)
             .header("Authorization", "Bearer ${server.sessionToken}")
 
+    private fun parseError(text: String, code: Int, fallback: String): String {
+        val parsed = runCatching { json.decodeFromString<ApiStatusResponse>(text).message }.getOrNull()
+        return parsed?.takeIf { it.isNotBlank() } ?: "$fallback (HTTP $code)."
+    }
+
+    suspend fun getHealth(): ServerHealthResponse = withContext(Dispatchers.IO) {
+        val req = authBuilder("${ensureBaseUrl()}/api/health").get().build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseError(text, resp.code, "Health check failed"))
+            }
+            json.decodeFromString(text)
+        }
+    }
+
+    suspend fun initializeEngine(): EngineHealthStatus = withContext(Dispatchers.IO) {
+        val req = authBuilder("${ensureBaseUrl()}/api/engine/init")
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseError(text, resp.code, "Engine init request failed"))
+            }
+            json.decodeFromString(text)
+        }
+    }
+
+    suspend fun runDiagnostics(): DiagnosticsReport = withContext(Dispatchers.IO) {
+        val req = authBuilder("${ensureBaseUrl()}/api/diagnostics/run")
+            .post("{}".toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseError(text, resp.code, "Diagnostics failed"))
+            }
+            json.decodeFromString(text)
+        }
+    }
+
     suspend fun extract(url: String, flatPlaylist: Boolean = false): Result<ExtractedMediaInfo> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -60,8 +104,7 @@ class LocalDownloaderApiClient(
                 client.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        val err = runCatching { json.decodeFromString<ApiStatusResponse>(text).message }.getOrNull()
-                        throw IllegalStateException(err ?: "Extraction failed (HTTP ${resp.code}).")
+                        throw IllegalStateException(parseError(text, resp.code, "Extraction failed"))
                     }
                     json.decodeFromString<ExtractedMediaInfo>(text)
                 }
@@ -75,8 +118,7 @@ class LocalDownloaderApiClient(
             client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val err = runCatching { json.decodeFromString<ApiStatusResponse>(text).message }.getOrNull()
-                    throw IllegalStateException(err ?: "Formats request failed (HTTP ${resp.code}).")
+                    throw IllegalStateException(parseError(text, resp.code, "Formats request failed"))
                 }
                 json.decodeFromString<List<ExtractedFormat>>(text)
             }
@@ -121,8 +163,7 @@ class LocalDownloaderApiClient(
             client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val err = runCatching { json.decodeFromString<ApiStatusResponse>(text).message }.getOrNull()
-                    throw IllegalStateException(err ?: "Playlist processing failed (HTTP ${resp.code}).")
+                    throw IllegalStateException(parseError(text, resp.code, "Playlist processing failed"))
                 }
                 json.decodeFromString<ExtractedMediaInfo>(text)
             }
@@ -140,7 +181,11 @@ class LocalDownloaderApiClient(
     suspend fun getEngineStatus(checkUpdates: Boolean = false): EngineHealthStatus = withContext(Dispatchers.IO) {
         val req = authBuilder("${ensureBaseUrl()}/api/engine/status?checkUpdates=$checkUpdates").get().build()
         client.newCall(req).execute().use { resp ->
-            json.decodeFromString(resp.body?.string().orEmpty())
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseError(text, resp.code, "Engine status check failed"))
+            }
+            json.decodeFromString(text)
         }
     }
 
@@ -149,14 +194,22 @@ class LocalDownloaderApiClient(
             .post("{}".toRequestBody(jsonMediaType))
             .build()
         client.newCall(req).execute().use { resp ->
-            json.decodeFromString(resp.body?.string().orEmpty())
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseError(text, resp.code, "Engine update failed"))
+            }
+            json.decodeFromString(text)
         }
     }
 
     suspend fun getStorage(): StorageInfoDto = withContext(Dispatchers.IO) {
         val req = authBuilder("${ensureBaseUrl()}/api/storage").get().build()
         client.newCall(req).execute().use { resp ->
-            json.decodeFromString(resp.body?.string().orEmpty())
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseError(text, resp.code, "Storage query failed"))
+            }
+            json.decodeFromString(text)
         }
     }
 

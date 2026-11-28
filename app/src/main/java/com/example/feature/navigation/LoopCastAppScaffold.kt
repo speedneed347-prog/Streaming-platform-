@@ -121,6 +121,10 @@ fun LoopCastAppScaffold(
     val dlSelectedPlaylistIds by downloaderViewModel.selectedPlaylistItemIds.collectAsStateWithLifecycle()
     val dlBatchUrls by downloaderViewModel.batchUrlsInput.collectAsStateWithLifecycle()
     val dlEngineHealth by downloaderViewModel.engineHealth.collectAsStateWithLifecycle()
+    val dlServerHealth by downloaderViewModel.serverHealth.collectAsStateWithLifecycle()
+    val dlDiagnosticsReport by downloaderViewModel.diagnosticsReport.collectAsStateWithLifecycle()
+    val dlDiagnosticsRunning by downloaderViewModel.diagnosticsRunning.collectAsStateWithLifecycle()
+    val dlSampleTestStatus by downloaderViewModel.sampleTestStatus.collectAsStateWithLifecycle()
     val dlEngineBusy by downloaderViewModel.engineBusy.collectAsStateWithLifecycle()
     val dlTasks by downloaderViewModel.allTasks.collectAsStateWithLifecycle()
     val dlHistoryTasks by downloaderViewModel.filteredHistoryTasks.collectAsStateWithLifecycle()
@@ -534,9 +538,24 @@ fun LoopCastAppScaffold(
                     composable<LoopCastRoute.EngineManagement> {
                         EngineManagementScreen(
                             health = dlEngineHealth,
+                            serverHealth = dlServerHealth,
+                            diagnosticsReport = dlDiagnosticsReport,
                             isBusy = dlEngineBusy,
+                            diagnosticsRunning = dlDiagnosticsRunning,
+                            sampleTestStatus = dlSampleTestStatus,
+                            snackbarMessage = dlSnackbar,
                             onCheckUpdates = { downloaderViewModel.refreshEngineHealth(checkRemoteLatest = true) },
                             onUpdateEngineNow = downloaderViewModel::updateEngineNow,
+                            onReinitializeEngine = downloaderViewModel::reinitializeEngine,
+                            onRunDiagnostics = downloaderViewModel::runEngineDiagnostics,
+                            onRunSampleTest = {
+                                downloaderViewModel.runAuthorizedSampleMediaTest(
+                                    onDownloadStarted = { navController.navigate(LoopCastRoute.ActiveDownloads) }
+                                )
+                            },
+                            onBuildCopyableDiagnostics = downloaderViewModel::buildCopyableDiagnosticsReport,
+                            onCopiedDiagnostics = downloaderViewModel::notifyDiagnosticsCopied,
+                            onClearSnackbar = downloaderViewModel::clearSnackbar,
                             onBack = { navController.popBackStack() }
                         )
                     }

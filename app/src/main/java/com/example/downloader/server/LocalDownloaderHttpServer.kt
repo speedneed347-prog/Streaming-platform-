@@ -1,6 +1,8 @@
 package com.example.downloader.server
 
+import com.example.downloader.engine.EngineLogBuffer
 import com.example.downloader.model.ApiStatusResponse
+import com.example.downloader.model.DiagnosticsReport
 import com.example.downloader.model.DownloadEventDto
 import com.example.downloader.model.DownloadTaskDto
 import com.example.downloader.model.EngineHealthStatus
@@ -9,6 +11,7 @@ import com.example.downloader.model.ExtractApiRequest
 import com.example.downloader.model.ExtractedFormat
 import com.example.downloader.model.ExtractedMediaInfo
 import com.example.downloader.model.PlaylistApiRequest
+import com.example.downloader.model.ServerHealthResponse
 import com.example.downloader.model.StorageInfoDto
 import com.example.downloader.model.UniversalDownloadRequest
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +34,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 interface LocalDownloaderApiHandler {
     val eventsFlow: SharedFlow<DownloadEventDto>
@@ -46,7 +50,9 @@ interface LocalDownloaderApiHandler {
     suspend fun handlePlaylist(request: PlaylistApiRequest): Result<ExtractedMediaInfo>
     suspend fun handleGetHistory(): List<DownloadTaskDto>
     suspend fun handleEngineStatus(checkRemoteLatest: Boolean): EngineHealthStatus
+    suspend fun handleEngineInit(): EngineHealthStatus = handleEngineStatus(false)
     suspend fun handleEngineUpdate(): EngineUpdateResult
+    suspend fun handleRunDiagnostics(): DiagnosticsReport = DiagnosticsReport()
     suspend fun handleStorageInfo(): StorageInfoDto
 }
 
@@ -54,11 +60,14 @@ interface LocalDownloaderApiHandler {
  * Embedded Android local HTTP/1.1 + Server-Sent Events (SSE) server running directly inside the app.
  * - Strictly bound to 127.0.0.1 loopback (never exposed to public networks).
  * - Authenticated with a per-process 256-bit cryptographically random session token.
- * - Exposes all REST API endpoints + real-time `/api/events` SSE stream for live download progress.
+ * - Exposes REST API endpoints including `GET /api/health`, `POST /api/engine/init`,
+ *   `POST /api/diagnostics/run`, plus real-time `/api/events` SSE stream.
+ * - Records server lifecycle events and HTTP/auth/internal errors into `EngineLogBuffer`.
  */
 class LocalDownloaderHttpServer(
     private val handler: LocalDownloaderApiHandler,
-    private val preferredPort: Int = DEFAULT_PORT
+    private val preferredPort: Int = DEFAULT_PORT,
+    private val logBuffer: EngineLogBuffer? = null
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -67,14 +76,22 @@ class LocalDownloaderHttpServer(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private val activeSseClients = AtomicInteger(0)
 
     val sessionToken: String = generateSessionToken()
     @Volatile var boundPort: Int = -1
         private set
+    @Volatile var startedAtMs: Long = 0L
+        private set
+
     val isRunning: Boolean
         get() = serverSocket?.isClosed == false && boundPort > 0
     val baseUrl: String
         get() = "http://127.0.0.1:$boundPort"
+    val uptimeMs: Long
+        get() = if (isRunning && startedAtMs > 0L) (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L) else 0L
+    val connectedSseClients: Int
+        get() = activeSseClients.get()
 
     fun start(): Int {
         if (isRunning) return boundPort
@@ -86,13 +103,18 @@ class LocalDownloaderHttpServer(
         }
         serverSocket = socket
         boundPort = socket.localPort
+        startedAtMs = System.currentTimeMillis()
+        logBuffer?.log("INFO", "HttpServer", "Bound loopback server strictly on 127.0.0.1:$boundPort (auth=Bearer 256-bit).")
 
         acceptJob = scope.launch {
             while (isActive && !socket.isClosed) {
                 try {
                     val client = socket.accept()
                     launch { handleConnection(client) }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (!socket.isClosed) {
+                        logBuffer?.log("ERROR", "HttpServer", "Accept loop error: ${e.message ?: e::class.java.simpleName}")
+                    }
                     break
                 }
             }
@@ -104,18 +126,21 @@ class LocalDownloaderHttpServer(
         runCatching { serverSocket?.close() }
         serverSocket = null
         boundPort = -1
+        startedAtMs = 0L
         acceptJob?.cancel()
         scope.cancel()
+        logBuffer?.log("INFO", "HttpServer", "Local HTTP server stopped.")
     }
 
     private suspend fun handleConnection(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 30_000
+            sock.soTimeout = 180_000
             val input = BufferedInputStream(sock.getInputStream())
             val output = sock.getOutputStream()
 
             val request = readHttpRequest(input) ?: return
             if (!isAuthorized(request)) {
+                logBuffer?.log("WARN", "HttpServer", "401 Unauthorized: ${request.method} ${request.path}")
                 writeJsonResponse(output, 401, "Unauthorized", json.encodeToString(ApiStatusResponse(false, "Invalid or missing local API token.")))
                 return
             }
@@ -130,11 +155,13 @@ class LocalDownloaderHttpServer(
             try {
                 routeApiRequest(request, output)
             } catch (e: Exception) {
+                val msg = e.message ?: "Internal local server error."
+                logBuffer?.log("ERROR", "HttpServer", "500 on ${request.method} ${request.path}: $msg")
                 writeJsonResponse(
                     output,
                     500,
                     "Internal Server Error",
-                    json.encodeToString(ApiStatusResponse(false, e.message ?: "Internal local server error."))
+                    json.encodeToString(ApiStatusResponse(false, msg))
                 )
             }
         }
@@ -145,13 +172,41 @@ class LocalDownloaderHttpServer(
         val method = req.method
 
         when {
+            method == "GET" && path == "/api/health" -> {
+                val engineStatus = handler.handleEngineStatus(checkRemoteLatest = false)
+                val health = ServerHealthResponse(
+                    ok = isRunning && engineStatus.ytDlpInstalled,
+                    serverRunning = isRunning,
+                    bindAddress = "127.0.0.1",
+                    port = boundPort,
+                    uptimeMs = uptimeMs,
+                    authenticated = true,
+                    sseClientsConnected = activeSseClients.get(),
+                    engineStatus = engineStatus
+                )
+                writeJsonResponse(output, 200, "OK", json.encodeToString(health))
+            }
+
+            method == "POST" && path == "/api/engine/init" -> {
+                val status = handler.handleEngineInit()
+                writeJsonResponse(output, 200, "OK", json.encodeToString(status))
+            }
+
+            method == "POST" && path == "/api/diagnostics/run" -> {
+                val report = handler.handleRunDiagnostics()
+                writeJsonResponse(output, 200, "OK", json.encodeToString(report))
+            }
+
             method == "POST" && path == "/api/extract" -> {
                 val payload = runCatching { json.decodeFromString<ExtractApiRequest>(req.body) }.getOrNull()
                     ?: return writeJsonResponse(output, 400, "Bad Request", json.encodeToString(ApiStatusResponse(false, "Invalid JSON body.")))
                 val res = handler.handleExtract(payload)
                 res.fold(
                     onSuccess = { writeJsonResponse(output, 200, "OK", json.encodeToString(it)) },
-                    onFailure = { writeJsonResponse(output, 422, "Unprocessable Entity", json.encodeToString(ApiStatusResponse(false, it.message ?: "Extraction failed."))) }
+                    onFailure = {
+                        logBuffer?.log("ERROR", "HttpServer", "422 /api/extract: ${it.message}")
+                        writeJsonResponse(output, 422, "Unprocessable Entity", json.encodeToString(ApiStatusResponse(false, it.message ?: "Extraction failed.")))
+                    }
                 )
             }
 
@@ -163,7 +218,10 @@ class LocalDownloaderHttpServer(
                 val res = handler.handleFormats(url)
                 res.fold(
                     onSuccess = { writeJsonResponse(output, 200, "OK", json.encodeToString(it)) },
-                    onFailure = { writeJsonResponse(output, 422, "Unprocessable Entity", json.encodeToString(ApiStatusResponse(false, it.message ?: "Format lookup failed."))) }
+                    onFailure = {
+                        logBuffer?.log("ERROR", "HttpServer", "422 /api/formats: ${it.message}")
+                        writeJsonResponse(output, 422, "Unprocessable Entity", json.encodeToString(ApiStatusResponse(false, it.message ?: "Format lookup failed.")))
+                    }
                 )
             }
 
@@ -220,7 +278,10 @@ class LocalDownloaderHttpServer(
                 val res = handler.handlePlaylist(payload)
                 res.fold(
                     onSuccess = { writeJsonResponse(output, 200, "OK", json.encodeToString(it)) },
-                    onFailure = { writeJsonResponse(output, 422, "Unprocessable Entity", json.encodeToString(ApiStatusResponse(false, it.message ?: "Playlist processing failed."))) }
+                    onFailure = {
+                        logBuffer?.log("ERROR", "HttpServer", "422 /api/playlist: ${it.message}")
+                        writeJsonResponse(output, 422, "Unprocessable Entity", json.encodeToString(ApiStatusResponse(false, it.message ?: "Playlist processing failed.")))
+                    }
                 )
             }
 
@@ -246,12 +307,14 @@ class LocalDownloaderHttpServer(
             }
 
             else -> {
+                logBuffer?.log("WARN", "HttpServer", "404 Not Found: $method $path")
                 writeJsonResponse(output, 404, "Not Found", json.encodeToString(ApiStatusResponse(false, "Endpoint not found: $method $path")))
             }
         }
     }
 
     private suspend fun handleSseStream(output: OutputStream) {
+        activeSseClients.incrementAndGet()
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: text/event-stream; charset=utf-8\r\n")
@@ -259,10 +322,10 @@ class LocalDownloaderHttpServer(
             append("Connection: keep-alive\r\n\r\n")
             append("event: connected\ndata: {\"ok\":true}\n\n")
         }
-        output.write(header.toByteArray(Charsets.UTF_8))
-        output.flush()
-
         try {
+            output.write(header.toByteArray(Charsets.UTF_8))
+            output.flush()
+
             handler.eventsFlow.collect { event ->
                 val payload = "event: ${event.eventType}\ndata: ${json.encodeToString(event)}\n\n"
                 output.write(payload.toByteArray(Charsets.UTF_8))
@@ -270,6 +333,8 @@ class LocalDownloaderHttpServer(
             }
         } catch (_: Exception) {
             // Client disconnected cleanly
+        } finally {
+            activeSseClients.decrementAndGet()
         }
     }
 

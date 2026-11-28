@@ -408,11 +408,20 @@ class UniversalDownloaderUpgradeTest {
             override suspend fun handlePlaylist(request: PlaylistApiRequest) = fakeEngine.extractInfo(request.url, true)
             override suspend fun handleGetHistory(): List<DownloadTaskDto> = repo.allTasks.first().filter { it.status.isTerminal }.map { it.toApiDto() }
             override suspend fun handleEngineStatus(checkRemoteLatest: Boolean) = fakeEngine.checkHealth(true, "http://127.0.0.1", checkRemoteLatest)
+            override suspend fun handleEngineInit() = fakeEngine.checkHealth(true, "http://127.0.0.1", false)
             override suspend fun handleEngineUpdate() = fakeEngine.updateEngine()
+            override suspend fun handleRunDiagnostics() = com.example.downloader.model.DiagnosticsReport(
+                generatedAtMs = System.currentTimeMillis(),
+                deviceAbi = "arm64-v8a",
+                passedCount = 8,
+                failedCount = 0,
+                pendingCount = 0
+            )
             override suspend fun handleStorageInfo() = StorageInfoDto(5_000_000_000L, 10_000_000_000L, 1024L, "Movies/LoopCast Live/")
         }
 
-        val server = LocalDownloaderHttpServer(handler = handler, preferredPort = 0)
+        val serverLogBuffer = com.example.downloader.engine.EngineLogBuffer()
+        val server = LocalDownloaderHttpServer(handler = handler, preferredPort = 0, logBuffer = serverLogBuffer)
         val port = server.start()
         assertTrue(port > 0)
         assertTrue(server.baseUrl.startsWith("http://127.0.0.1:"))
@@ -500,6 +509,26 @@ class UniversalDownloaderUpgradeTest {
             assertTrue(health.ffmpegInstalled)
             assertTrue(health.localServerRunning)
             assertEquals(1820, health.extractorCount)
+
+            // 7. GET /api/health, POST /api/engine/init, POST /api/diagnostics/run & server logs
+            val serverHealth = client.getHealth()
+            assertTrue(serverHealth.ok)
+            assertTrue(serverHealth.serverRunning)
+            assertEquals("127.0.0.1", serverHealth.bindAddress)
+            assertEquals(port, serverHealth.port)
+            assertTrue(serverHealth.authenticated)
+            assertTrue(serverHealth.engineStatus.ytDlpInstalled)
+
+            val initStatus = client.initializeEngine()
+            assertTrue(initStatus.ytDlpInstalled)
+
+            val diagReport = client.runDiagnostics()
+            assertEquals(8, diagReport.passedCount)
+            assertEquals(0, diagReport.failedCount)
+
+            val recordedLogs = serverLogBuffer.snapshot()
+            assertTrue("Server startup must be logged", recordedLogs.any { it.source == "HttpServer" && it.message.contains("127.0.0.1:") })
+            assertTrue("Unauthorized 401 access must be logged", recordedLogs.any { it.source == "HttpServer" && it.message.contains("401") })
 
             val update = client.updateEngine()
             assertTrue(update.success)

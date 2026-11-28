@@ -9,17 +9,22 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.LoopCastApplication
 import com.example.downloader.engine.DownloadManager
+import com.example.downloader.engine.EngineDiagnosticsRunner
 import com.example.downloader.model.AudioOutputFormat
 import com.example.downloader.model.ContainerFormatChoice
+import com.example.downloader.model.DiagnosticStatus
+import com.example.downloader.model.DiagnosticsReport
 import com.example.downloader.model.DownloadEventDto
 import com.example.downloader.model.DownloadMode
 import com.example.downloader.model.DownloadStatus
 import com.example.downloader.model.DownloadTask
 import com.example.downloader.model.DownloaderSettings
 import com.example.downloader.model.EngineHealthStatus
+import com.example.downloader.model.EngineInitPhase
 import com.example.downloader.model.ExtractedMediaInfo
 import com.example.downloader.model.HistoryFilter
 import com.example.downloader.model.PlaylistApiRequest
+import com.example.downloader.model.ServerHealthResponse
 import com.example.downloader.model.StorageInfo
 import com.example.downloader.model.SubtitleFormat
 import com.example.downloader.model.UniversalDownloadRequest
@@ -106,18 +111,33 @@ class DownloaderViewModel(
     private val _batchUrlsInput = MutableStateFlow("")
     val batchUrlsInput: StateFlow<String> = _batchUrlsInput.asStateFlow()
 
-    // Engine Health & Update state
+    // Engine Health, Diagnostics & Update state
     private val _engineHealth = MutableStateFlow(
         EngineHealthStatus(
+            initPhase = downloadManager.engineInitPhaseFlow.value.name,
+            initStatusDetail = "Checking runtime...",
             ytDlpInstalled = false,
             ytDlpVersion = "Initializing...",
             ffmpegInstalled = false,
             ffmpegVersion = "Checking...",
             localServerRunning = downloadManager.localServer.isRunning,
-            localServerAddress = if (downloadManager.localServer.isRunning) downloadManager.localServer.baseUrl else "Starting..."
+            localServerAddress = if (downloadManager.localServer.isRunning) downloadManager.localServer.baseUrl else "Starting...",
+            diagnostics = downloadManager.diagnosticsRunner.defaultPendingChecks()
         )
     )
     val engineHealth: StateFlow<EngineHealthStatus> = _engineHealth.asStateFlow()
+
+    private val _serverHealth = MutableStateFlow<ServerHealthResponse?>(null)
+    val serverHealth: StateFlow<ServerHealthResponse?> = _serverHealth.asStateFlow()
+
+    private val _diagnosticsReport = MutableStateFlow(downloadManager.diagnosticsRunner.getLastReport())
+    val diagnosticsReport: StateFlow<DiagnosticsReport> = _diagnosticsReport.asStateFlow()
+
+    private val _diagnosticsRunning = MutableStateFlow(false)
+    val diagnosticsRunning: StateFlow<Boolean> = _diagnosticsRunning.asStateFlow()
+
+    private val _sampleTestStatus = MutableStateFlow<String?>(null)
+    val sampleTestStatus: StateFlow<String?> = _sampleTestStatus.asStateFlow()
 
     private val _engineBusy = MutableStateFlow(false)
     val engineBusy: StateFlow<Boolean> = _engineBusy.asStateFlow()
@@ -199,7 +219,13 @@ class DownloaderViewModel(
                     }
                 }
         }
-        refreshEngineHealth(checkRemoteLatest = false)
+        // Automatically refresh live engine health whenever initialization phase changes
+        // (NOT_STARTED -> INITIALIZING -> READY / FAILED) so UI never stays stuck in PENDING!
+        viewModelScope.launch {
+            downloadManager.engineInitPhaseFlow.collect {
+                refreshEngineHealth(checkRemoteLatest = false)
+            }
+        }
     }
 
     fun onUrlInputChange(value: String) {
@@ -608,28 +634,166 @@ class DownloaderViewModel(
         }
     }
 
-    // --- Engine Management (yt-dlp + FFmpeg + Local Server 127.0.0.1) ---
+    // --- Engine Management (yt-dlp + FFmpeg + Local Server 127.0.0.1 + 8-Check Diagnostics) ---
 
     fun refreshEngineHealth(checkRemoteLatest: Boolean = false) {
         viewModelScope.launch {
             _engineBusy.value = true
-            runCatching { apiClient.getEngineStatus(checkUpdates = checkRemoteLatest) }.fold(
-                onSuccess = { status ->
+            val result = runCatching {
+                if (checkRemoteLatest) {
+                    val status = apiClient.getEngineStatus(checkUpdates = true)
+                    val health = runCatching { apiClient.getHealth() }.getOrNull()
+                    status to health
+                } else {
+                    val health = apiClient.getHealth()
+                    health.engineStatus to health
+                }
+            }
+            result.fold(
+                onSuccess = { (status, healthResp) ->
                     _engineHealth.value = status
+                    if (healthResp != null) _serverHealth.value = healthResp
                     if (checkRemoteLatest) {
                         _snackbarMessage.value = if (status.updateAvailable) {
                             "Update available: ${status.latestCompatibleVersion} (installed: ${status.ytDlpVersion})."
+                        } else if (status.ytDlpInstalled) {
+                            "yt-dlp engine verified (${status.ytDlpVersion})."
                         } else {
-                            "yt-dlp engine is up to date (${status.ytDlpVersion})."
+                            status.lastError ?: "yt-dlp engine is not ready yet."
                         }
                     }
                 },
                 onFailure = { err ->
-                    _snackbarMessage.value = err.message ?: "Could not inspect engine status."
+                    val errMsg = err.message ?: "Could not inspect engine status."
+                    _engineHealth.update { current ->
+                        current.copy(
+                            initPhase = EngineInitPhase.FAILED.name,
+                            lastError = errMsg,
+                            recentLogs = downloadManager.engineLogBuffer.snapshot()
+                        )
+                    }
+                    _snackbarMessage.value = errMsg
                 }
             )
             _engineBusy.value = false
         }
+    }
+
+    fun reinitializeEngine() {
+        viewModelScope.launch {
+            _engineBusy.value = true
+            _engineHealth.update {
+                it.copy(
+                    initPhase = EngineInitPhase.INITIALIZING.name,
+                    initStatusDetail = "Re-initializing yt-dlp & FFmpeg runtimes..."
+                )
+            }
+            runCatching { apiClient.initializeEngine() }.fold(
+                onSuccess = { status ->
+                    _engineHealth.value = status
+                    _serverHealth.value = runCatching { apiClient.getHealth() }.getOrNull()
+                    _snackbarMessage.value = if (status.healthy) {
+                        "Engines verified: yt-dlp ${status.ytDlpVersion} & FFmpeg ready."
+                    } else {
+                        status.lastError ?: status.initStatusDetail
+                    }
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "Engine initialization failed."
+                    _engineHealth.update {
+                        it.copy(
+                            initPhase = EngineInitPhase.FAILED.name,
+                            lastError = errMsg,
+                            recentLogs = downloadManager.engineLogBuffer.snapshot()
+                        )
+                    }
+                    _snackbarMessage.value = errMsg
+                }
+            )
+            _engineBusy.value = false
+        }
+    }
+
+    fun runEngineDiagnostics() {
+        viewModelScope.launch {
+            _diagnosticsRunning.value = true
+            _diagnosticsReport.update { report ->
+                report.copy(
+                    checks = report.checks.map { it.copy(status = DiagnosticStatus.RUNNING, summary = "Running check...") }
+                )
+            }
+            runCatching { apiClient.runDiagnostics() }.fold(
+                onSuccess = { report ->
+                    _diagnosticsReport.value = report
+                    refreshEngineHealth(checkRemoteLatest = false)
+                    _snackbarMessage.value = "Diagnostics complete: ${report.passedCount} PASS, ${report.failedCount} FAIL."
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "Diagnostics execution failed."
+                    _snackbarMessage.value = errMsg
+                }
+            )
+            _diagnosticsRunning.value = false
+        }
+    }
+
+    /**
+     * Tests the complete real Universal Downloader pipeline (POST /api/extract -> format listing ->
+     * POST /api/download -> SSE progress -> final media file) with an authorized public CC sample MP4 URL.
+     */
+    fun runAuthorizedSampleMediaTest(onDownloadStarted: () -> Unit = {}) {
+        val sampleUrl = EngineDiagnosticsRunner.SAMPLE_AUTHORIZED_TEST_URL
+        viewModelScope.launch {
+            _sampleTestStatus.value = "Extracting sample media metadata via local API..."
+            apiClient.extract(sampleUrl, flatPlaylist = false).fold(
+                onSuccess = { info ->
+                    _sampleTestStatus.value = "Extracted '${info.title}' (${info.formats.size} format(s)). Starting download..."
+                    val req = UniversalDownloadRequest(
+                        url = info.webpageUrl.ifBlank { sampleUrl },
+                        title = info.title.ifBlank { "Sample Verification Video" },
+                        extractorName = info.extractorName,
+                        thumbnailUrl = info.thumbnailUrl,
+                        mode = DownloadMode.BEST_VIDEO_AUDIO,
+                        preferredContainer = ContainerFormatChoice.MP4,
+                        allowDuplicateOverride = true
+                    )
+                    runCatching { apiClient.startDownload(req) }.fold(
+                        onSuccess = { resp ->
+                            _sampleTestStatus.value = if (resp.ok) {
+                                "PASS: Extracted ${info.formats.size} format(s) & queued download (${resp.taskId?.take(8)})."
+                            } else {
+                                "Download rejected: ${resp.message}"
+                            }
+                            _snackbarMessage.value = resp.message
+                            refreshEngineHealth(checkRemoteLatest = false)
+                            if (resp.ok) onDownloadStarted()
+                        },
+                        onFailure = { err ->
+                            val msg = "Sample download start failed: ${err.message}"
+                            _sampleTestStatus.value = "FAIL: $msg"
+                            _snackbarMessage.value = msg
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Sample extraction failed."
+                    _sampleTestStatus.value = "FAIL: $msg"
+                    _snackbarMessage.value = msg
+                    refreshEngineHealth(checkRemoteLatest = false)
+                }
+            )
+        }
+    }
+
+    fun buildCopyableDiagnosticsReport(): String {
+        return EngineDiagnosticsRunner.formatCopyableDiagnosticsReport(
+            health = _engineHealth.value,
+            report = _diagnosticsReport.value
+        )
+    }
+
+    fun notifyDiagnosticsCopied() {
+        _snackbarMessage.value = "Diagnostics & engine logs copied to clipboard."
     }
 
     fun updateEngineNow() {

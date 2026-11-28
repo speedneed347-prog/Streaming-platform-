@@ -207,8 +207,13 @@ fun DownloaderHomeScreen(
                                     .background(if (engineHealth.healthy) StatusConnectedGreen else StatusWarningAmber)
                             )
                             Column {
+                                val ffShort = when {
+                                    engineHealth.ffmpegInstalled -> "Ready"
+                                    engineHealth.initPhase == com.example.downloader.model.EngineInitPhase.INITIALIZING.name -> "Initializing"
+                                    else -> "Unavailable"
+                                }
                                 Text(
-                                    text = "yt-dlp ${engineHealth.ytDlpVersion} • FFmpeg ${if (engineHealth.ffmpegInstalled) "Ready" else "Pending"}",
+                                    text = "yt-dlp ${engineHealth.ytDlpVersion} • FFmpeg $ffShort",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = TextPrimary,
                                     maxLines = 1,
@@ -216,7 +221,12 @@ fun DownloaderHomeScreen(
                                 )
                                 Text(
                                     text = if (engineHealth.localServerRunning) {
-                                        "Local API ${engineHealth.localServerAddress} • ${if (engineHealth.extractorCount > 0) "${engineHealth.extractorCount} extractors" else "Universal extractors"}"
+                                        val tail = if (engineHealth.extractorCount > 0) {
+                                            "${engineHealth.extractorCount} extractors"
+                                        } else {
+                                            engineHealth.initStatusDetail.ifBlank { "Tap to inspect diagnostics" }
+                                        }
+                                        "Local API ${engineHealth.localServerAddress} • $tail"
                                     } else {
                                         "Starting local loopback server..."
                                     },

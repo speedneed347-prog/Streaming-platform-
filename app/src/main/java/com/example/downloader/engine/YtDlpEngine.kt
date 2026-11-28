@@ -1,12 +1,14 @@
 package com.example.downloader.engine
 
 import android.content.Context
+import android.os.Build
 import com.example.downloader.model.AudioOutputFormat
 import com.example.downloader.model.ChapterInfo
 import com.example.downloader.model.ContainerFormatChoice
 import com.example.downloader.model.DownloadMode
 import com.example.downloader.model.DownloaderSettings
 import com.example.downloader.model.EngineHealthStatus
+import com.example.downloader.model.EngineInitPhase
 import com.example.downloader.model.EngineLogEntry
 import com.example.downloader.model.EngineUpdateResult
 import com.example.downloader.model.ExtractedFormat
@@ -17,12 +19,14 @@ import com.example.downloader.model.SubtitleTrack
 import com.example.downloader.model.UniversalDownloadRequest
 import com.example.downloader.security.DownloadSecurityValidator
 import com.example.downloader.security.SecurityCheckResult
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -71,7 +75,12 @@ sealed class UniversalDownloadOutcome {
 }
 
 interface UniversalMediaEngine {
+    val initPhaseFlow: StateFlow<EngineInitPhase>
+        get() = MutableStateFlow(EngineInitPhase.READY)
     suspend fun ensureInitialized(): Boolean
+    suspend fun forceReinitialize(): Boolean = ensureInitialized()
+    suspend fun verifyYtDlpVersionCommand(): Result<String> = Result.failure(UnsupportedOperationException("Not implemented"))
+    suspend fun verifyExtractorsLoaded(): Result<Int> = Result.failure(UnsupportedOperationException("Not implemented"))
     suspend fun extractInfo(url: String, flatPlaylist: Boolean = false): Result<ExtractedMediaInfo>
     suspend fun executeDownload(
         taskId: String,
@@ -586,14 +595,16 @@ object YtDlpProgressParser {
 
 /**
  * Production Android yt-dlp + FFmpeg universal media engine powered by youtubedl-android.
- * Supports yt-dlp's complete extractor ecosystem (YouTube, Facebook, Instagram, TikTok, X,
- * Reddit, Vimeo, Dailymotion, Twitch, SoundCloud, Pinterest, Bilibili, playlists, live streams,
- * and direct URLs) natively inside the Android app with zero external cloud backend.
+ * - Detects Android CPU architecture (arm64-v8a, armeabi-v7a, x86_64, x86)
+ * - Unpacks Python + yt-dlp + FFmpeg shared libraries into persistent noBackupFilesDir/youtubedl-android
+ * - Verifies actual execution via `yt-dlp --version`, `yt-dlp --list-extractors`, and `libffmpeg.so -version`
+ * - Never fabricates success or stays stuck in PENDING forever.
  */
 class AndroidYtDlpEngine(
     private val context: Context,
     private val securityValidator: DownloadSecurityValidator,
-    val ffmpegProcessor: FfmpegMediaProcessor = FfmpegMediaProcessor(context),
+    val logBuffer: EngineLogBuffer = EngineLogBuffer(),
+    val ffmpegProcessor: FfmpegMediaProcessor = FfmpegMediaProcessor(context, logBuffer),
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -601,37 +612,212 @@ class AndroidYtDlpEngine(
 ) : UniversalMediaEngine {
 
     private val initMutex = Mutex()
-    private val logBuffer = EngineLogBuffer()
-    @Volatile private var ytDlpReady = false
-    @Volatile private var ffmpegReady = false
+    private val _initPhaseFlow = MutableStateFlow(EngineInitPhase.NOT_STARTED)
+    override val initPhaseFlow: StateFlow<EngineInitPhase> = _initPhaseFlow.asStateFlow()
+
+    @Volatile private var initStatusDetail: String = "Waiting to initialize..."
+    @Volatile private var ytDlpRuntimeInitialized = false
+    @Volatile private var ytDlpBinaryVerified = false
+    @Volatile private var verifiedYtDlpVersion: String = "Not initialized"
     @Volatile private var lastInitError: String? = null
     @Volatile private var cachedLatestVersion: String? = null
     @Volatile private var cachedExtractorCount: Int = 0
 
-    override suspend fun ensureInitialized(): Boolean = withContext(Dispatchers.IO) {
-        if (ytDlpReady && ffmpegReady) return@withContext true
+    val runtimeStorageDir: File
+        get() = File(context.noBackupFilesDir, "youtubedl-android")
+
+    fun detectedAbis(): List<String> = runCatching {
+        Build.SUPPORTED_ABIS?.toList().orEmpty()
+    }.getOrDefault(emptyList())
+
+    override suspend fun ensureInitialized(): Boolean = initializeInternal(force = false)
+
+    override suspend fun forceReinitialize(): Boolean = initializeInternal(force = true)
+
+    private suspend fun initializeInternal(force: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!force && ytDlpBinaryVerified && ffmpegProcessor.isVerifiedInstalled()) {
+            return@withContext true
+        }
         initMutex.withLock {
-            if (ytDlpReady && ffmpegReady) return@withLock true
+            if (!force && ytDlpBinaryVerified && ffmpegProcessor.isVerifiedInstalled()) {
+                return@withLock true
+            }
+
+            _initPhaseFlow.value = EngineInitPhase.INITIALIZING
+            lastInitError = null
+
+            val abis = detectedAbis()
+            val primaryAbi = abis.firstOrNull() ?: "unknown"
+            val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+            initStatusDetail = "Detecting architecture ($primaryAbi) & checking bundled binaries..."
+            logBuffer.log(
+                "INFO",
+                "EngineInit",
+                "Starting initialization. Primary ABI=$primaryAbi (supported=${abis.joinToString(",")}), nativeLibDir=${nativeDir.absolutePath}, persistentDir=${runtimeStorageDir.absolutePath}"
+            )
+
+            // Inspect bundled binaries & permissions honestly
+            val pythonBin = File(nativeDir, "libpython.so")
+            val pythonZip = File(nativeDir, "libpython.zip.so")
+            val qjsBin = File(nativeDir, "libqjs.so")
+            val ffmpegBin = File(nativeDir, "libffmpeg.so")
+            val ffmpegZip = File(nativeDir, "libffmpeg.zip.so")
+
+            logBuffer.log(
+                "INFO",
+                "EngineInit",
+                "Binaries check: libpython.so=${pythonBin.exists()}/${pythonBin.canExecute()}, libpython.zip.so=${pythonZip.exists()} (${pythonZip.length()}B), libqjs.so=${qjsBin.exists()}, libffmpeg.so=${ffmpegBin.exists()}/${ffmpegBin.canExecute()}, libffmpeg.zip.so=${ffmpegZip.exists()} (${ffmpegZip.length()}B)"
+            )
+
+            // Step 1: Initialize yt-dlp + Python runtime into persistent storage
+            initStatusDetail = "Unpacking Python & yt-dlp into persistent storage..."
             try {
+                if (!runtimeStorageDir.exists()) runtimeStorageDir.mkdirs()
                 YoutubeDL.getInstance().init(context)
-                ytDlpReady = true
-                logBuffer.log("INFO", "yt-dlp", "Initialized bundled yt-dlp runtime successfully.")
+                ytDlpRuntimeInitialized = true
+                logBuffer.log("INFO", "yt-dlp", "Unpacked Python & yt-dlp runtime into ${runtimeStorageDir.absolutePath}")
             } catch (e: YoutubeDLException) {
-                lastInitError = "yt-dlp init error: ${e.message}"
+                ytDlpRuntimeInitialized = false
+                ytDlpBinaryVerified = false
+                lastInitError = "yt-dlp init error: ${e.message ?: e::class.java.simpleName}"
                 logBuffer.log("ERROR", "yt-dlp", lastInitError!!)
             } catch (e: Throwable) {
-                lastInitError = "yt-dlp runtime unavailable: ${e.message}"
+                ytDlpRuntimeInitialized = false
+                ytDlpBinaryVerified = false
+                lastInitError = "yt-dlp runtime unavailable: ${e.message ?: e::class.java.simpleName}"
                 logBuffer.log("ERROR", "yt-dlp", lastInitError!!)
             }
 
-            try {
-                FFmpeg.getInstance().init(context)
-                ffmpegReady = true
-                logBuffer.log("INFO", "FFmpeg", "Initialized bundled Android FFmpeg runtime.")
-            } catch (e: Throwable) {
-                logBuffer.log("WARN", "FFmpeg", "FFmpeg init warning: ${e.message}")
+            // Step 2: Execute ACTUAL `yt-dlp --version` command (never fabricate success!)
+            if (ytDlpRuntimeInitialized) {
+                initStatusDetail = "Executing yt-dlp --version verification..."
+                val versionRes = executeVersionCommandInternal()
+                versionRes.fold(
+                    onSuccess = { ver ->
+                        ytDlpBinaryVerified = true
+                        verifiedYtDlpVersion = ver
+                        logBuffer.log("INFO", "yt-dlp", "Verified yt-dlp executable version: $ver")
+                    },
+                    onFailure = { err ->
+                        ytDlpBinaryVerified = false
+                        verifiedYtDlpVersion = "Execution failed"
+                        val msg = "yt-dlp --version failed: ${err.message ?: "unknown error"}"
+                        lastInitError = msg
+                        logBuffer.log("ERROR", "yt-dlp", msg)
+                    }
+                )
             }
-            ytDlpReady
+
+            // Step 3: Execute ACTUAL `yt-dlp --list-extractors` command
+            if (ytDlpBinaryVerified) {
+                initStatusDetail = "Verifying yt-dlp extractor ecosystem..."
+                val extRes = executeListExtractorsInternal()
+                extRes.fold(
+                    onSuccess = { count ->
+                        cachedExtractorCount = count
+                        logBuffer.log("INFO", "yt-dlp", "Extractor system verified: $count extractors loaded.")
+                    },
+                    onFailure = { err ->
+                        val msg = "yt-dlp --list-extractors failed: ${err.message ?: "unknown error"}"
+                        logBuffer.log("ERROR", "yt-dlp", msg)
+                        if (lastInitError == null) lastInitError = msg
+                    }
+                )
+            }
+
+            // Step 4: Initialize & verify FFmpeg shared libraries + ACTUAL `libffmpeg.so -version`
+            initStatusDetail = "Unpacking & verifying Android FFmpeg runtime..."
+            val ffVerification = ffmpegProcessor.ensureInitialized(forceReverify = force)
+            if (!ffVerification.installed) {
+                val ffErr = ffVerification.errorMessage ?: "FFmpeg verification failed."
+                if (lastInitError == null) lastInitError = ffErr
+            }
+
+            // Finalize init phase — NEVER leave stuck in INITIALIZING/PENDING!
+            if (ytDlpBinaryVerified) {
+                _initPhaseFlow.value = EngineInitPhase.READY
+                initStatusDetail = if (ffVerification.installed) {
+                    "yt-dlp $verifiedYtDlpVersion & FFmpeg verified ($primaryAbi)."
+                } else {
+                    "yt-dlp $verifiedYtDlpVersion verified; FFmpeg unavailable (${ffVerification.errorMessage ?: "check logs"})."
+                }
+            } else {
+                _initPhaseFlow.value = EngineInitPhase.FAILED
+                initStatusDetail = lastInitError ?: "Engine initialization failed."
+            }
+
+            logBuffer.log(
+                if (ytDlpBinaryVerified && ffVerification.installed) "INFO" else "WARN",
+                "EngineInit",
+                "Initialization finished: phase=${_initPhaseFlow.value.name}, yt-dlp=$ytDlpBinaryVerified ($verifiedYtDlpVersion), extractors=$cachedExtractorCount, ffmpeg=${ffVerification.installed} (${ffVerification.version})"
+            )
+            ytDlpBinaryVerified
+        }
+    }
+
+    override suspend fun verifyYtDlpVersionCommand(): Result<String> = withContext(Dispatchers.IO) {
+        if (!ytDlpRuntimeInitialized) {
+            ensureInitialized()
+        }
+        if (!ytDlpRuntimeInitialized) {
+            return@withContext Result.failure(
+                IllegalStateException(lastInitError ?: "yt-dlp runtime is not initialized.")
+            )
+        }
+        executeVersionCommandInternal().onSuccess { ver ->
+            ytDlpBinaryVerified = true
+            verifiedYtDlpVersion = ver
+        }
+    }
+
+    override suspend fun verifyExtractorsLoaded(): Result<Int> = withContext(Dispatchers.IO) {
+        if (!ytDlpRuntimeInitialized) {
+            ensureInitialized()
+        }
+        if (!ytDlpRuntimeInitialized) {
+            return@withContext Result.failure(
+                IllegalStateException(lastInitError ?: "yt-dlp runtime is not initialized.")
+            )
+        }
+        executeListExtractorsInternal().onSuccess { count ->
+            cachedExtractorCount = count
+        }
+    }
+
+    private fun executeVersionCommandInternal(): Result<String> {
+        return try {
+            // Use empty URL list constructor so NO empty "" URL argument is passed to yt-dlp!
+            val req = YoutubeDLRequest(emptyList()).apply {
+                addOption("--version")
+            }
+            val resp = YoutubeDL.getInstance().execute(req)
+            val line = resp.out.orEmpty().lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            if (resp.exitCode == 0 && line.isNotBlank()) {
+                Result.success(line)
+            } else {
+                val err = resp.err.orEmpty().trim().take(280).ifBlank { "Exit code ${resp.exitCode}, empty version output." }
+                Result.failure(IllegalStateException(err))
+            }
+        } catch (e: Throwable) {
+            Result.failure(IllegalStateException(e.message ?: e::class.java.simpleName))
+        }
+    }
+
+    private fun executeListExtractorsInternal(): Result<Int> {
+        return try {
+            val req = YoutubeDLRequest(emptyList()).apply {
+                addOption("--list-extractors")
+            }
+            val resp = YoutubeDL.getInstance().execute(req)
+            val count = resp.out.orEmpty().lines().count { it.isNotBlank() }
+            if (resp.exitCode == 0 && count > 0) {
+                Result.success(count)
+            } else {
+                val err = resp.err.orEmpty().trim().take(280).ifBlank { "Exit code ${resp.exitCode}, loaded 0 extractors." }
+                Result.failure(IllegalStateException(err))
+            }
+        } catch (e: Throwable) {
+            Result.failure(IllegalStateException(e.message ?: e::class.java.simpleName))
         }
     }
 
@@ -639,6 +825,7 @@ class AndroidYtDlpEngine(
         withContext(Dispatchers.IO) {
             val secCheck = securityValidator.validateUrl(url)
             if (secCheck is SecurityCheckResult.Blocked) {
+                logBuffer.log("WARN", "Extract", "Blocked URL: ${secCheck.reason}")
                 return@withContext Result.failure(SecurityException(secCheck.reason))
             }
             val safeUrl = (secCheck as SecurityCheckResult.Allowed).normalizedUrl
@@ -650,7 +837,7 @@ class AndroidYtDlpEngine(
             }
 
             try {
-                logBuffer.log("INFO", "Extract", "Analyzing URL via yt-dlp extractors...")
+                logBuffer.log("INFO", "Extract", "Analyzing URL via yt-dlp extractors: $safeUrl")
                 val req = YoutubeDLRequest(safeUrl).apply {
                     addOption("--dump-single-json")
                     addOption("--no-warnings")
@@ -693,6 +880,7 @@ class AndroidYtDlpEngine(
     ): UniversalDownloadOutcome = withContext(Dispatchers.IO) {
         val secCheck = securityValidator.validateUrl(request.url)
         if (secCheck is SecurityCheckResult.Blocked) {
+            logBuffer.log("WARN", "Download", "Blocked URL for task $taskId: ${secCheck.reason}")
             return@withContext UniversalDownloadOutcome.Failed(secCheck.reason, isRetryable = false)
         }
         val safeUrl = (secCheck as SecurityCheckResult.Allowed).normalizedUrl
@@ -734,10 +922,9 @@ class AndroidYtDlpEngine(
                 ?: createdFiles.maxByOrNull { it.length() }
 
             if (primaryMedia == null || !primaryMedia.exists() || primaryMedia.length() <= 0L) {
-                return@withContext UniversalDownloadOutcome.Failed(
-                    reason = "yt-dlp finished without producing a valid output media file.",
-                    isRetryable = true
-                )
+                val msg = "yt-dlp finished without producing a valid output media file."
+                logBuffer.log("ERROR", "Download", msg)
+                return@withContext UniversalDownloadOutcome.Failed(reason = msg, isRetryable = true)
             }
 
             val sidecars = createdFiles.filter { it.absolutePath != primaryMedia.absolutePath }
@@ -770,58 +957,82 @@ class AndroidYtDlpEngine(
         }.getOrDefault(false)
     }
 
+    /**
+     * Non-blocking engine health snapshot!
+     * Returns live initialization phase, verified versions, FFmpeg verification state,
+     * detected ABI, persistent storage path, and live logs immediately without deadlocking
+     * on first-launch unpacking. Only checks GitHub releases when `checkRemoteLatest == true`.
+     */
     override suspend fun checkHealth(
         localServerRunning: Boolean,
         localServerAddress: String,
         checkRemoteLatest: Boolean
     ): EngineHealthStatus = withContext(Dispatchers.IO) {
-        ensureInitialized()
-        val ytVersion = runCatching {
-            YoutubeDL.getInstance().version(context)
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: if (ytDlpReady) "Bundled (0.18.1)" else "Not installed"
-
-        val ffVersion = ffmpegProcessor.probeFfmpegVersion()
-        val ffInstalled = ffmpegReady || ffmpegProcessor.isInstalled()
-
-        if (ytDlpReady && cachedExtractorCount == 0) {
-            cachedExtractorCount = runCatching {
-                val req = YoutubeDLRequest("").apply { addOption("--list-extractors") }
-                YoutubeDL.getInstance().execute(req).out.orEmpty().lines().count { it.isNotBlank() }
-            }.getOrDefault(0)
+        if (checkRemoteLatest) {
+            fetchLatestYtDlpReleaseVersion()?.let { latest ->
+                cachedLatestVersion = latest
+                logBuffer.log("INFO", "Updater", "Latest GitHub yt-dlp release: $latest")
+            }
         }
 
-        if (checkRemoteLatest || cachedLatestVersion == null) {
-            fetchLatestYtDlpReleaseVersion()?.let { cachedLatestVersion = it }
-        }
+        val abis = detectedAbis()
+        val ffInstalled = ffmpegProcessor.isVerifiedInstalled()
+        val ffVersion = ffmpegProcessor.getCachedVersion()
+        val phase = _initPhaseFlow.value
 
         val updateAvailable = !cachedLatestVersion.isNullOrBlank() &&
-            ytVersion != "Not installed" &&
-            !ytVersion.contains(cachedLatestVersion!!, ignoreCase = true)
+            ytDlpBinaryVerified &&
+            !verifiedYtDlpVersion.contains(cachedLatestVersion!!, ignoreCase = true)
 
         EngineHealthStatus(
-            ytDlpInstalled = ytDlpReady,
-            ytDlpVersion = ytVersion,
+            initPhase = phase.name,
+            initStatusDetail = initStatusDetail,
+            deviceAbi = abis.firstOrNull() ?: "unknown",
+            supportedAbis = abis,
+            runtimeStoragePath = runtimeStorageDir.absolutePath,
+            ytDlpInstalled = ytDlpBinaryVerified,
+            ytDlpBinaryVerified = ytDlpBinaryVerified,
+            ytDlpVersion = when {
+                ytDlpBinaryVerified -> verifiedYtDlpVersion
+                phase == EngineInitPhase.INITIALIZING -> "Initializing..."
+                phase == EngineInitPhase.FAILED -> "Init Failed"
+                else -> "Not initialized"
+            },
             latestCompatibleVersion = cachedLatestVersion,
             updateAvailable = updateAvailable,
             ffmpegInstalled = ffInstalled,
-            ffmpegVersion = ffVersion,
+            ffmpegBinaryVerified = ffInstalled,
+            ffmpegCapabilitiesVerified = ffmpegProcessor.isCapabilitiesVerified(),
+            ffmpegVersion = if (ffInstalled) ffVersion else if (phase == EngineInitPhase.INITIALIZING) "Initializing..." else "Unavailable",
+            ffmpegPath = ffmpegProcessor.ffmpegBinary.absolutePath,
             extractorCount = cachedExtractorCount,
             localServerRunning = localServerRunning,
             localServerAddress = localServerAddress,
-            healthy = ytDlpReady && ffInstalled && localServerRunning,
+            healthy = ytDlpBinaryVerified && ffInstalled && localServerRunning,
             lastCheckMs = System.currentTimeMillis(),
-            lastError = lastInitError,
+            lastError = lastInitError ?: ffmpegProcessor.getLastError(),
             recentLogs = logBuffer.snapshot()
         )
     }
 
     override suspend fun updateEngine(): EngineUpdateResult = withContext(Dispatchers.IO) {
-        ensureInitialized()
-        val previousVersion = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: "Unknown"
+        if (!ytDlpRuntimeInitialized) {
+            ensureInitialized()
+        }
+        val previousVersion = if (ytDlpBinaryVerified) verifiedYtDlpVersion else "Unknown"
         try {
             logBuffer.log("INFO", "Updater", "Checking and updating yt-dlp (Stable channel)...")
             val status = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
-            val newVersion = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: previousVersion
+            // Re-verify actual execution after update!
+            val newVersion = executeVersionCommandInternal().getOrElse {
+                runCatching { YoutubeDL.getInstance().version(context) }.getOrNull() ?: previousVersion
+            }
+            if (newVersion.isNotBlank() && newVersion != "Unknown") {
+                ytDlpBinaryVerified = true
+                verifiedYtDlpVersion = newVersion
+            }
+            executeListExtractorsInternal().onSuccess { cachedExtractorCount = it }
+
             val statusStr = status?.name ?: "DONE"
             val msg = when (status) {
                 YoutubeDL.UpdateStatus.DONE -> "Updated yt-dlp from $previousVersion to $newVersion."

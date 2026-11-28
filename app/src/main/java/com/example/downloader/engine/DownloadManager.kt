@@ -22,12 +22,14 @@ import com.example.downloader.data.DownloaderRepository
 import com.example.downloader.model.ApiStatusResponse
 import com.example.downloader.model.AudioOutputFormat
 import com.example.downloader.model.ContainerFormatChoice
+import com.example.downloader.model.DiagnosticsReport
 import com.example.downloader.model.DownloadEventDto
 import com.example.downloader.model.DownloadStatus
 import com.example.downloader.model.DownloadTask
 import com.example.downloader.model.DownloadTaskDto
 import com.example.downloader.model.DownloaderSettings
 import com.example.downloader.model.EngineHealthStatus
+import com.example.downloader.model.EngineInitPhase
 import com.example.downloader.model.EngineUpdateResult
 import com.example.downloader.model.ExtractApiRequest
 import com.example.downloader.model.ExtractedFormat
@@ -80,10 +82,12 @@ class DownloadManager(
     private val securityValidator: DownloadSecurityValidator,
     private val videoLibraryRepository: VideoLibraryRepository,
     private val metadataExtractor: MediaMetadataExtractor,
-    val ffmpegProcessor: FfmpegMediaProcessor = FfmpegMediaProcessor(context),
+    val engineLogBuffer: EngineLogBuffer = EngineLogBuffer(),
+    val ffmpegProcessor: FfmpegMediaProcessor = FfmpegMediaProcessor(context, engineLogBuffer),
     val ytDlpEngine: UniversalMediaEngine = AndroidYtDlpEngine(
         context = context,
         securityValidator = securityValidator,
+        logBuffer = engineLogBuffer,
         ffmpegProcessor = ffmpegProcessor
     )
 ) : LocalDownloaderApiHandler {
@@ -140,14 +144,27 @@ class DownloadManager(
         taskWorkspaceProvider = { taskId -> storageManager.getTaskWorkspaceDirectory(taskId) }
     )
 
-    val localServer = LocalDownloaderHttpServer(handler = this)
+    val localServer = LocalDownloaderHttpServer(
+        handler = this,
+        logBuffer = engineLogBuffer
+    )
     val apiClient: LocalDownloaderApiClient by lazy {
         if (!localServer.isRunning) {
             runCatching { localServer.start() }
         }
         LocalDownloaderApiClient(server = localServer)
     }
+    val diagnosticsRunner = EngineDiagnosticsRunner(
+        context = context,
+        engine = ytDlpEngine,
+        ffmpegProcessor = ffmpegProcessor,
+        localServer = localServer,
+        storageManager = storageManager,
+        logBuffer = engineLogBuffer,
+        settingsProvider = { settings.first() }
+    )
 
+    val engineInitPhaseFlow: StateFlow<EngineInitPhase> = ytDlpEngine.initPhaseFlow
     override val eventsFlow: SharedFlow<DownloadEventDto> = queueManager.eventsFlow
 
     val allTasks: Flow<List<DownloadTask>> = repository.allTasks
@@ -161,11 +178,16 @@ class DownloadManager(
             val port = localServer.start()
             Log.i(TAG, "LoopCast local downloader engine server listening on 127.0.0.1:$port")
         }.onFailure { err ->
-            Log.e(TAG, "Failed to bind local downloader server: ${err.message}")
+            val msg = "Failed to bind local downloader server: ${err.message}"
+            Log.e(TAG, msg)
+            engineLogBuffer.log("ERROR", "HttpServer", msg)
         }
         scope.launch {
             runCatching { queueManager.recoverInterruptedTasks() }
             runCatching { ytDlpEngine.ensureInitialized() }
+                .onFailure { err ->
+                    engineLogBuffer.log("ERROR", "EngineInit", "Unhandled init exception: ${err.message ?: err::class.java.simpleName}")
+                }
         }
     }
 
@@ -199,11 +221,13 @@ class DownloadManager(
             is EnqueueDownloadResult.DuplicateDetected -> ApiStatusResponse(
                 ok = false,
                 message = res.message,
-                taskId = res.existingTask.id
+                taskId = res.existingTask.id,
+                duplicateDetected = true
             )
             is EnqueueDownloadResult.InsufficientStorage -> ApiStatusResponse(
                 ok = false,
-                message = res.message
+                message = res.message,
+                insufficientStorage = true
             )
             is EnqueueDownloadResult.Rejected -> ApiStatusResponse(
                 ok = false,
@@ -249,15 +273,28 @@ class DownloadManager(
     }
 
     override suspend fun handleEngineStatus(checkRemoteLatest: Boolean): EngineHealthStatus {
-        return ytDlpEngine.checkHealth(
+        val status = ytDlpEngine.checkHealth(
             localServerRunning = localServer.isRunning,
             localServerAddress = if (localServer.isRunning) localServer.baseUrl else "Stopped",
             checkRemoteLatest = checkRemoteLatest
         )
+        return status.copy(
+            localServerUptimeMs = localServer.uptimeMs,
+            diagnostics = diagnosticsRunner.getLastReport().checks
+        )
+    }
+
+    override suspend fun handleEngineInit(): EngineHealthStatus {
+        ytDlpEngine.forceReinitialize()
+        return handleEngineStatus(checkRemoteLatest = false)
     }
 
     override suspend fun handleEngineUpdate(): EngineUpdateResult {
         return ytDlpEngine.updateEngine()
+    }
+
+    override suspend fun handleRunDiagnostics(): DiagnosticsReport {
+        return diagnosticsRunner.runAllDiagnostics()
     }
 
     override suspend fun handleStorageInfo(): StorageInfoDto {

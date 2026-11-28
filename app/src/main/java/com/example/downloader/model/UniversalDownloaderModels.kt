@@ -140,6 +140,46 @@ data class UniversalDownloadRequest(
 )
 
 @Serializable
+enum class EngineInitPhase(val label: String) {
+    NOT_STARTED("Not Started"),
+    INITIALIZING("Initializing"),
+    READY("Ready"),
+    FAILED("Failed")
+}
+
+@Serializable
+enum class DiagnosticStatus(val label: String) {
+    PENDING("PENDING"),
+    RUNNING("RUNNING"),
+    PASS("PASS"),
+    FAIL("FAIL")
+}
+
+@Serializable
+data class DiagnosticCheckResult(
+    val id: String,
+    val name: String,
+    val status: DiagnosticStatus = DiagnosticStatus.PENDING,
+    val summary: String = "Not run yet",
+    val detail: String = "",
+    val durationMs: Long = 0L,
+    val checkedAtMs: Long = 0L
+)
+
+@Serializable
+data class DiagnosticsReport(
+    val generatedAtMs: Long = 0L,
+    val deviceAbi: String = "",
+    val supportedAbis: List<String> = emptyList(),
+    val androidApiLevel: Int = 0,
+    val runtimeStoragePath: String = "",
+    val checks: List<DiagnosticCheckResult> = emptyList(),
+    val passedCount: Int = 0,
+    val failedCount: Int = 0,
+    val pendingCount: Int = 0
+)
+
+@Serializable
 data class EngineLogEntry(
     val timestampMs: Long,
     val level: String,
@@ -149,19 +189,42 @@ data class EngineLogEntry(
 
 @Serializable
 data class EngineHealthStatus(
+    val initPhase: String = EngineInitPhase.NOT_STARTED.name,
+    val initStatusDetail: String = "Waiting to initialize...",
+    val deviceAbi: String = "",
+    val supportedAbis: List<String> = emptyList(),
+    val runtimeStoragePath: String = "",
     val ytDlpInstalled: Boolean = false,
-    val ytDlpVersion: String = "Checking...",
+    val ytDlpBinaryVerified: Boolean = false,
+    val ytDlpVersion: String = "Not initialized",
     val latestCompatibleVersion: String? = null,
     val updateAvailable: Boolean = false,
     val ffmpegInstalled: Boolean = false,
-    val ffmpegVersion: String = "Checking...",
+    val ffmpegBinaryVerified: Boolean = false,
+    val ffmpegCapabilitiesVerified: Boolean = false,
+    val ffmpegVersion: String = "Not verified",
+    val ffmpegPath: String = "",
     val extractorCount: Int = 0,
     val localServerRunning: Boolean = false,
     val localServerAddress: String = "127.0.0.1",
+    val localServerUptimeMs: Long = 0L,
     val healthy: Boolean = false,
     val lastCheckMs: Long = 0L,
     val lastError: String? = null,
-    val recentLogs: List<EngineLogEntry> = emptyList()
+    val recentLogs: List<EngineLogEntry> = emptyList(),
+    val diagnostics: List<DiagnosticCheckResult> = emptyList()
+)
+
+@Serializable
+data class ServerHealthResponse(
+    val ok: Boolean,
+    val serverRunning: Boolean,
+    val bindAddress: String,
+    val port: Int,
+    val uptimeMs: Long,
+    val authenticated: Boolean = true,
+    val sseClientsConnected: Int = 0,
+    val engineStatus: EngineHealthStatus
 )
 
 @Serializable
