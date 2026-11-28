@@ -15,4 +15,14 @@ sealed interface LoopCastRoute {
     @Serializable data object EncoderSettings : LoopCastRoute
     @Serializable data object History : LoopCastRoute
     @Serializable data object AppSettings : LoopCastRoute
+
+    // Independent Video Downloader Module Routes
+    @Serializable data object DownloaderHome : LoopCastRoute
+    @Serializable data object UrlAnalyzer : LoopCastRoute
+    @Serializable data object QualitySelection : LoopCastRoute
+    @Serializable data object DownloadQueue : LoopCastRoute
+    @Serializable data object ActiveDownloads : LoopCastRoute
+    @Serializable data object CompletedDownloads : LoopCastRoute
+    @Serializable data object DownloadHistory : LoopCastRoute
+    @Serializable data object DownloadSettings : LoopCastRoute
 }

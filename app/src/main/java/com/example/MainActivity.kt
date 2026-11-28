@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import com.example.feature.common.LoopCastViewModel
+import com.example.feature.downloader.DownloaderViewModel
 import com.example.feature.navigation.LoopCastAppScaffold
 import com.example.ui.theme.LoopCastTheme
 
@@ -18,6 +19,10 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: LoopCastViewModel by viewModels {
         LoopCastViewModel.factory(application)
+    }
+
+    private val downloaderViewModel: DownloaderViewModel by viewModels {
+        DownloaderViewModel.factory(application)
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -30,7 +35,10 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermissionIfNeeded()
         setContent {
             LoopCastTheme {
-                LoopCastAppScaffold(viewModel = viewModel)
+                LoopCastAppScaffold(
+                    viewModel = viewModel,
+                    downloaderViewModel = downloaderViewModel
+                )
             }
         }
     }

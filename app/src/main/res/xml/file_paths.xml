@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path
+        name="loopcast_movies"
+        path="Movies/LoopCast Live/" />
+    <files-path
+        name="loopcast_internal_movies"
+        path="Movies/LoopCast Live/" />
+    <cache-path
+        name="loopcast_cache"
+        path="." />
+</paths>

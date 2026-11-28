@@ -8,10 +8,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CastConnected
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.outlined.CastConnected
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.VideoLibrary
@@ -43,6 +45,16 @@ import com.example.feature.common.LoopCastViewModel
 import com.example.feature.customrtmp.CustomRtmpConfigScreen
 import com.example.feature.dashboard.LiveDashboardScreen
 import com.example.feature.destinations.DestinationsScreen
+import com.example.feature.downloader.ActiveDownloadsScreen
+import com.example.feature.downloader.CompletedDownloadsScreen
+import com.example.feature.downloader.DownloadHistoryScreen
+import com.example.feature.downloader.DownloadQueueScreen
+import com.example.feature.downloader.DownloadSettingsScreen
+import com.example.feature.downloader.DownloaderDialogs
+import com.example.feature.downloader.DownloaderHomeScreen
+import com.example.feature.downloader.DownloaderViewModel
+import com.example.feature.downloader.QualitySelectionScreen
+import com.example.feature.downloader.UrlAnalyzerScreen
 import com.example.feature.facebook.FacebookConfigScreen
 import com.example.feature.history.HistoryScreen
 import com.example.feature.home.HomeScreen
@@ -54,6 +66,7 @@ import com.example.feature.settings.EncoderSettingsScreen
 import com.example.feature.youtube.YouTubeConfigScreen
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.FacebookBlue
 import com.example.ui.theme.StudioBackground
 import com.example.ui.theme.StudioSurface
 import com.example.ui.theme.TextSecondary
@@ -69,6 +82,7 @@ private data class TopLevelTab(
 private val topLevelTabs = listOf(
     TopLevelTab(LoopCastRoute.Home, "Studio", Icons.Filled.Home, Icons.Outlined.Home, "nav_home"),
     TopLevelTab(LoopCastRoute.Library, "Media", Icons.Filled.VideoLibrary, Icons.Outlined.VideoLibrary, "nav_library"),
+    TopLevelTab(LoopCastRoute.DownloaderHome, "Downloads", Icons.Filled.Download, Icons.Outlined.Download, "nav_downloads"),
     TopLevelTab(LoopCastRoute.Destinations, "Outputs", Icons.Filled.CastConnected, Icons.Outlined.CastConnected, "nav_destinations"),
     TopLevelTab(LoopCastRoute.LiveDashboard, "Monitor", Icons.Filled.MonitorHeart, Icons.Outlined.MonitorHeart, "nav_monitor")
 )
@@ -76,6 +90,7 @@ private val topLevelTabs = listOf(
 @Composable
 fun LoopCastAppScaffold(
     viewModel: LoopCastViewModel,
+    downloaderViewModel: DownloaderViewModel,
     modifier: Modifier = Modifier
 ) {
     val navController = rememberNavController()
@@ -93,9 +108,23 @@ fun LoopCastAppScaffold(
     val importStatus by viewModel.importStatus.collectAsStateWithLifecycle()
     val testState by viewModel.connectionTestState.collectAsStateWithLifecycle()
 
+    // Downloader module state
+    val dlUrlInput by downloaderViewModel.urlInput.collectAsStateWithLifecycle()
+    val dlAnalysisState by downloaderViewModel.analysisState.collectAsStateWithLifecycle()
+    val dlSelectedFormatId by downloaderViewModel.selectedFormatId.collectAsStateWithLifecycle()
+    val dlTasks by downloaderViewModel.allTasks.collectAsStateWithLifecycle()
+    val dlHistoryTasks by downloaderViewModel.filteredHistoryTasks.collectAsStateWithLifecycle()
+    val dlHistoryFilter by downloaderViewModel.historyFilter.collectAsStateWithLifecycle()
+    val dlSettings by downloaderViewModel.settings.collectAsStateWithLifecycle()
+    val dlStorageInfo by downloaderViewModel.storageInfo.collectAsStateWithLifecycle()
+    val dlSnackbar by downloaderViewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val dlPendingDuplicate by downloaderViewModel.pendingDuplicate.collectAsStateWithLifecycle()
+    val dlPendingMobileData by downloaderViewModel.pendingMobileData.collectAsStateWithLifecycle()
+
     val showTopLevelNav = currentDest?.let { dest ->
         dest.hasRoute<LoopCastRoute.Home>() ||
             dest.hasRoute<LoopCastRoute.Library>() ||
+            dest.hasRoute<LoopCastRoute.DownloaderHome>() ||
             dest.hasRoute<LoopCastRoute.Destinations>() ||
             dest.hasRoute<LoopCastRoute.LiveDashboard>()
     } ?: true
@@ -130,7 +159,11 @@ fun LoopCastAppScaffold(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
                                         contentDescription = tab.label,
                                         tint = if (selected) {
-                                            if (tab.route == LoopCastRoute.LiveDashboard && health.activeDestinationCount > 0) BroadcastCrimson else ElectricCyan
+                                            when {
+                                                tab.route == LoopCastRoute.LiveDashboard && health.activeDestinationCount > 0 -> BroadcastCrimson
+                                                tab.route == LoopCastRoute.DownloaderHome -> FacebookBlue
+                                                else -> ElectricCyan
+                                            }
                                         } else TextSecondary
                                     )
                                 },
@@ -367,8 +400,198 @@ fun LoopCastAppScaffold(
                             onBack = { navController.popBackStack() }
                         )
                     }
+
+                    // --- Independent Video Downloader Module Screens ---
+                    composable<LoopCastRoute.DownloaderHome> {
+                        DownloaderHomeScreen(
+                            urlInput = dlUrlInput,
+                            analysisState = dlAnalysisState,
+                            allTasks = dlTasks,
+                            storageInfo = dlStorageInfo,
+                            snackbarMessage = dlSnackbar,
+                            onUrlInputChange = downloaderViewModel::onUrlInputChange,
+                            onPasteUrl = downloaderViewModel::pasteUrl,
+                            onAnalyzeClick = {
+                                downloaderViewModel.analyzeCurrentUrl(
+                                    onSuccessNavigate = { navController.navigate(LoopCastRoute.QualitySelection) }
+                                )
+                            },
+                            onQuickDownloadClick = {
+                                downloaderViewModel.quickAnalyzeAndDownload(
+                                    onMultipleFormatsNavigate = { navController.navigate(LoopCastRoute.QualitySelection) },
+                                    onStartedNavigate = { navController.navigate(LoopCastRoute.ActiveDownloads) }
+                                )
+                            },
+                            onOpenAnalyzerScreen = { navController.navigate(LoopCastRoute.UrlAnalyzer) },
+                            onOpenQualityScreen = { navController.navigate(LoopCastRoute.QualitySelection) },
+                            onOpenQueue = { navController.navigate(LoopCastRoute.DownloadQueue) },
+                            onOpenActive = { navController.navigate(LoopCastRoute.ActiveDownloads) },
+                            onOpenCompleted = { navController.navigate(LoopCastRoute.CompletedDownloads) },
+                            onOpenHistory = { navController.navigate(LoopCastRoute.DownloadHistory) },
+                            onOpenSettings = { navController.navigate(LoopCastRoute.DownloadSettings) },
+                            onPause = downloaderViewModel::pauseDownload,
+                            onResume = downloaderViewModel::resumeDownload,
+                            onCancel = downloaderViewModel::cancelDownload,
+                            onRetry = downloaderViewModel::retryDownload,
+                            onOpen = downloaderViewModel::openDownload,
+                            onShare = downloaderViewModel::shareDownload,
+                            onUseInLoopStudio = { task ->
+                                downloaderViewModel.importAndUseInLoopStudio(task) { videoId ->
+                                    viewModel.selectSingleVideoForLoop(videoId)
+                                    navigateTopLevel(LoopCastRoute.Home)
+                                }
+                            },
+                            onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = false) },
+                            onClearSnackbar = downloaderViewModel::clearSnackbar
+                        )
+                    }
+
+                    composable<LoopCastRoute.UrlAnalyzer> {
+                        UrlAnalyzerScreen(
+                            urlInput = dlUrlInput,
+                            analysisState = dlAnalysisState,
+                            onUrlInputChange = downloaderViewModel::onUrlInputChange,
+                            onPasteUrl = downloaderViewModel::pasteUrl,
+                            onAnalyze = { downloaderViewModel.analyzeCurrentUrl() },
+                            onProceedToQualitySelection = { navController.navigate(LoopCastRoute.QualitySelection) },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.QualitySelection> {
+                        QualitySelectionScreen(
+                            analysisState = dlAnalysisState,
+                            selectedFormatId = dlSelectedFormatId,
+                            storageInfo = dlStorageInfo,
+                            onSelectFormat = downloaderViewModel::selectFormat,
+                            onStartDownload = {
+                                downloaderViewModel.startSelectedDownload(
+                                    onStarted = {
+                                        navController.navigate(LoopCastRoute.ActiveDownloads) {
+                                            popUpTo(LoopCastRoute.DownloaderHome) { inclusive = false }
+                                        }
+                                    }
+                                )
+                            },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.DownloadQueue> {
+                        DownloadQueueScreen(
+                            allTasks = dlTasks,
+                            onPause = downloaderViewModel::pauseDownload,
+                            onResume = downloaderViewModel::resumeDownload,
+                            onCancel = downloaderViewModel::cancelDownload,
+                            onRetry = downloaderViewModel::retryDownload,
+                            onOpen = downloaderViewModel::openDownload,
+                            onShare = downloaderViewModel::shareDownload,
+                            onUseInLoopStudio = { task ->
+                                downloaderViewModel.importAndUseInLoopStudio(task) { videoId ->
+                                    viewModel.selectSingleVideoForLoop(videoId)
+                                    navigateTopLevel(LoopCastRoute.Home)
+                                }
+                            },
+                            onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = false) },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.ActiveDownloads> {
+                        ActiveDownloadsScreen(
+                            allTasks = dlTasks,
+                            onPause = downloaderViewModel::pauseDownload,
+                            onResume = downloaderViewModel::resumeDownload,
+                            onCancel = downloaderViewModel::cancelDownload,
+                            onRetry = downloaderViewModel::retryDownload,
+                            onOpen = downloaderViewModel::openDownload,
+                            onShare = downloaderViewModel::shareDownload,
+                            onUseInLoopStudio = { task ->
+                                downloaderViewModel.importAndUseInLoopStudio(task) { videoId ->
+                                    viewModel.selectSingleVideoForLoop(videoId)
+                                    navigateTopLevel(LoopCastRoute.Home)
+                                }
+                            },
+                            onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = false) },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.CompletedDownloads> {
+                        CompletedDownloadsScreen(
+                            allTasks = dlTasks,
+                            onPause = downloaderViewModel::pauseDownload,
+                            onResume = downloaderViewModel::resumeDownload,
+                            onCancel = downloaderViewModel::cancelDownload,
+                            onRetry = downloaderViewModel::retryDownload,
+                            onOpen = downloaderViewModel::openDownload,
+                            onShare = downloaderViewModel::shareDownload,
+                            onUseInLoopStudio = { task ->
+                                downloaderViewModel.importAndUseInLoopStudio(task) { videoId ->
+                                    viewModel.selectSingleVideoForLoop(videoId)
+                                    navigateTopLevel(LoopCastRoute.Home)
+                                }
+                            },
+                            onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = true) },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.DownloadHistory> {
+                        DownloadHistoryScreen(
+                            historyTasks = dlHistoryTasks,
+                            selectedFilter = dlHistoryFilter,
+                            onFilterChange = downloaderViewModel::setHistoryFilter,
+                            onRetry = downloaderViewModel::retryDownload,
+                            onOpen = downloaderViewModel::openDownload,
+                            onShare = downloaderViewModel::shareDownload,
+                            onUseInLoopStudio = { task ->
+                                downloaderViewModel.importAndUseInLoopStudio(task) { videoId ->
+                                    viewModel.selectSingleVideoForLoop(videoId)
+                                    navigateTopLevel(LoopCastRoute.Home)
+                                }
+                            },
+                            onDelete = { id -> downloaderViewModel.deleteDownload(id, deleteLocalFile = false) },
+                            onClearHistory = downloaderViewModel::clearHistory,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable<LoopCastRoute.DownloadSettings> {
+                        DownloadSettingsScreen(
+                            settings = dlSettings,
+                            storageInfo = dlStorageInfo,
+                            onMaxConcurrentChange = downloaderViewModel::updateMaxConcurrent,
+                            onDefaultQualityChange = downloaderViewModel::updateDefaultQuality,
+                            onWifiOnlyChange = downloaderViewModel::updateWifiOnly,
+                            onMobileDataWarningChange = downloaderViewModel::updateMobileDataWarning,
+                            onNotificationsEnabledChange = downloaderViewModel::updateNotificationsEnabled,
+                            onPickCustomFolder = downloaderViewModel::updateCustomStorageFolder,
+                            onDuplicateDetectionChange = downloaderViewModel::updateDuplicateDetection,
+                            onAutoImportLibraryChange = downloaderViewModel::updateAutoImportToLibrary,
+                            onAutoThumbnailChange = downloaderViewModel::updateAutoGenerateThumbnail,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
                 }
             }
+
+            DownloaderDialogs(
+                pendingDuplicate = dlPendingDuplicate,
+                pendingMobileData = dlPendingMobileData,
+                onConfirmDuplicate = {
+                    downloaderViewModel.confirmDuplicateDownload(
+                        onStarted = { navController.navigate(LoopCastRoute.ActiveDownloads) }
+                    )
+                },
+                onDismissDuplicate = downloaderViewModel::dismissDuplicatePrompt,
+                onConfirmMobileData = {
+                    downloaderViewModel.confirmMobileDataDownload(
+                        onStarted = { navController.navigate(LoopCastRoute.ActiveDownloads) }
+                    )
+                },
+                onDismissMobileData = downloaderViewModel::dismissMobileDataPrompt
+            )
         }
     }
 }

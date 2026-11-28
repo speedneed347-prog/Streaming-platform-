@@ -17,6 +17,13 @@ import com.example.domain.repository.PlaylistRepository
 import com.example.domain.repository.SettingsRepository
 import com.example.domain.repository.StreamingHistoryRepository
 import com.example.domain.repository.VideoLibraryRepository
+import com.example.downloader.analyzer.ProviderRegistry
+import com.example.downloader.analyzer.UrlAnalyzer
+import com.example.downloader.data.DownloadPreferencesManager
+import com.example.downloader.data.DownloaderRepositoryImpl
+import com.example.downloader.engine.DownloadManager
+import com.example.downloader.security.DownloadSecurityValidator
+import com.example.downloader.storage.DownloadStorageManager
 import com.example.streamingengine.monitor.SystemTelemetryMonitor
 import com.example.streamingengine.router.StreamRouter
 
@@ -49,6 +56,33 @@ class AppContainer(application: Application) {
         destinationRepository = destinationRepository,
         historyRepository = streamingHistoryRepository,
         settingsRepository = settingsRepository
+    )
+
+    // Independent Video Downloader Module
+    val downloadPreferencesManager = DownloadPreferencesManager(application)
+    val downloadSecurityValidator = DownloadSecurityValidator()
+    val downloaderRepository = DownloaderRepositoryImpl(
+        dao = database.downloadTaskDao(),
+        prefs = downloadPreferencesManager
+    )
+    val downloadStorageManager = DownloadStorageManager(
+        context = application,
+        securityValidator = downloadSecurityValidator
+    )
+    val urlAnalyzer = UrlAnalyzer(
+        securityValidator = downloadSecurityValidator,
+        providerRegistry = ProviderRegistry()
+    )
+    val downloadManager = DownloadManager(
+        context = application,
+        repository = downloaderRepository,
+        historyRepository = downloaderRepository,
+        preferencesManager = downloadPreferencesManager,
+        storageManager = downloadStorageManager,
+        urlAnalyzer = urlAnalyzer,
+        securityValidator = downloadSecurityValidator,
+        videoLibraryRepository = videoLibraryRepository,
+        metadataExtractor = metadataExtractor
     )
 }
 

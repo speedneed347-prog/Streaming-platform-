@@ -3,4 +3,8 @@
     <string name="notification_channel_name">Live Broadcast Engine</string>
     <string name="notification_channel_desc">Shows active multi-platform RTMP/RTMPS broadcast telemetry and stop controls</string>
     <string name="action_stop_all">Stop All</string>
+    <string name="downloader_channel_name">Video Downloads</string>
+    <string name="downloader_channel_desc">Shows progress and controls for active video downloads</string>
+    <string name="action_pause_all_downloads">Pause All</string>
+    <string name="action_cancel_all_downloads">Cancel All</string>
 </resources>
